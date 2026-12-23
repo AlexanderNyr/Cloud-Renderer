@@ -1,5 +1,6 @@
 //! Integrator: path tracing with no time budget, converging to the exact solution.
 use crate::atmosphere::{limits, Atmosphere, RG};
+use crate::gpu::{self, Session};
 use crate::noise::{lerp, smoothstep, Field};
 use crate::phase::around;
 use crate::rng::Rng;
@@ -8,20 +9,22 @@ use crate::volume::Volume;
 use glam::{Mat3, Vec3};
 use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const TILE: usize = 16;
+/// Pixels in the unit of work: a row of a tile.
+pub(crate) const SEG: usize = TILE;
 
 pub struct Scene {
     pub s: Settings,
     pub vols: Vec<Arc<Volume>>,
     pub atm: Atmosphere,
-    basis: Mat3,
-    pos: Vec3,
+    pub(crate) basis: Mat3,
+    pub(crate) pos: Vec3,
     noise: Field,
-    max_dist: f32,
+    pub(crate) max_dist: f32,
 }
 
 /// Cache of baked layers: the camera, the sun and so on change without rebuilding voxels.
@@ -41,9 +44,17 @@ pub struct Progress {
     /// Share of tiles that have not converged yet, ‰.
     pub active: AtomicUsize,
     pub finished: AtomicBool,
+    /// The result will not be needed: do not finish the paths in flight.
+    pub discard: AtomicBool,
+    pub cpu_samples: AtomicU64,
+    pub gpu_samples: AtomicU64,
+    pub gpu_name: Mutex<String>,
+    /// Why the GPU does not take part.
+    pub gpu_error: Mutex<Option<String>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Px {
     pub sum: [f32; 3],
     pub alpha: f32,
@@ -52,10 +63,26 @@ pub struct Px {
     pub n: u32,
 }
 
+impl Px {
+    fn add(&mut self, o: &Px) {
+        for i in 0..3 {
+            self.sum[i] += o.sum[i];
+        }
+        self.alpha += o.alpha;
+        self.lum += o.lum;
+        self.lum2 += o.lum2;
+        self.n += o.n;
+    }
+}
+
 pub struct Film {
     pub w: usize,
     pub h: usize,
     rows: Vec<Mutex<Vec<Px>>>,
+    /// What the GPU has accumulated in the current render; empty without a GPU.
+    pub(crate) gpu: Mutex<Vec<Px>>,
+    /// Number of `render` calls so far.
+    runs: AtomicU32,
 }
 
 /// Linear HDR image with the variance of the mean.
@@ -70,12 +97,25 @@ pub struct Hdr {
 
 impl Film {
     pub fn new(w: usize, h: usize) -> Self {
-        Film { w, h, rows: (0..h).map(|_| Mutex::new(vec![Px::default(); w])).collect() }
+        Film { w, h, rows: (0..h).map(|_| Mutex::new(vec![Px::default(); w])).collect(), gpu: Default::default(), runs: Default::default() }
+    }
+    fn merge_gpu(&self) {
+        let mut g = self.gpu.lock().unwrap();
+        for (r, a) in self.rows.iter().zip(g.chunks(self.w)) {
+            r.lock().unwrap().iter_mut().zip(a).for_each(|(p, a)| p.add(a));
+        }
+        *g = vec![];
     }
     pub fn snapshot(&self) -> Hdr {
         let mut o = Hdr { w: self.w, h: self.h, ..Default::default() };
-        for r in &self.rows {
-            for p in r.lock().unwrap().iter() {
+        // Locked for the whole snapshot, so that a merge cannot count samples twice.
+        let g = self.gpu.lock().unwrap();
+        for (y, r) in self.rows.iter().enumerate() {
+            for (x, p) in r.lock().unwrap().iter().enumerate() {
+                let mut p = *p;
+                if let Some(a) = g.get(y * self.w + x) {
+                    p.add(a);
+                }
                 let k = 1.0 / p.n.max(1) as f32;
                 o.rgb.push(Vec3::from(p.sum) * k);
                 o.alpha.push(p.alpha * k);
@@ -382,6 +422,37 @@ fn ground_hit(o: Vec3, d: Vec3) -> Option<f32> {
     (q >= 0.0).then(|| (c / (-b + q.sqrt())) as f32)
 }
 
+/// Samples left in the current round, in segments of `SEG` pixels: an endless list of passes over the
+/// active part of the frame. CPU threads and the GPU take from it as fast as they can.
+struct Queue {
+    first_pass: u32,
+    per_pass: u64,
+    /// Not taken yet, as [start, end).
+    left: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Queue {
+    fn take(&self, n: u64, share: bool) -> Option<(u64, u64)> {
+        let mut v = self.left.lock().unwrap();
+        let r = v.last_mut()?;
+        let have = r.1 - r.0;
+        // Near the end leave half to the others, so that everybody finishes together.
+        let n = if share { n.min(have.div_ceil(2)) } else { n.min(have) };
+        let out = (r.0, r.0 + n);
+        r.0 += n;
+        if r.0 == r.1 {
+            v.pop();
+        }
+        Some(out)
+    }
+    fn is_empty(&self) -> bool {
+        self.left.lock().unwrap().is_empty()
+    }
+    fn pass(&self, i: u64) -> (u32, u32) {
+        (self.first_pass + (i / self.per_pass) as u32, (i % self.per_pass) as u32)
+    }
+}
+
 /// Accumulates samples up to `target` passes, cancellation, the time limit or the noise threshold.
 /// Calling again with a larger `target` continues the render.
 pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
@@ -392,86 +463,366 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
     let mut active = vec![true; tw * th];
     p.target.store(target, Ordering::Relaxed);
     p.active.store(1000, Ordering::Relaxed);
-    let first = p.pass.load(Ordering::Relaxed);
-    for pass in first..target {
-        p.rows.store(0, Ordering::Relaxed);
-        let act = &active;
-        (0..h).into_par_iter().with_max_len(1).for_each(|y| {
-            if p.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut buf: Vec<Option<(Vec3, f32)>> = vec![None; w];
-            for (x, b) in buf.iter_mut().enumerate() {
-                if !act[y / TILE * tw + x / TILE] {
-                    continue;
-                }
-                if x % 32 == 0 && p.cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let mut rng = Rng::new((y * w + x) as u64 + 1, ((q.seed as u64) << 32) | pass as u64);
-                // Tent filter with a 1-pixel radius: antialiasing without stair steps.
-                let tent = |u: f32| if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() };
-                let (jx, jy) = (0.5 + tent(rng.f()) * 0.75, 0.5 + tent(rng.f()) * 0.75);
-                let (c, a) = sc.trace(x as f32 + jx, y as f32 + jy, &mut rng);
-                if c.is_finite() {
-                    *b = Some((c, a));
-                }
-            }
-            let mut row = film.rows[y].lock().unwrap();
-            for (px, b) in row.iter_mut().zip(buf) {
-                if let Some((c, a)) = b {
-                    for i in 0..3 {
-                        px.sum[i] += c[i];
-                    }
-                    let m = lum(c);
-                    px.alpha += a;
-                    px.lum += m;
-                    px.lum2 += m * m;
-                    px.n += 1;
-                }
-            }
-            p.rows.fetch_add(1, Ordering::Relaxed);
+    // Every call has its own random numbers: an interrupted pass must not repeat the samples it already has.
+    let run = film.runs.fetch_add(1, Ordering::Relaxed);
+    let stop = || {
+        p.cancel.load(Ordering::Relaxed)
+            || q.time_limit_min > 0.0 && start.elapsed().as_secs_f32() > q.time_limit_min * 60.0
+    };
+    let mut session: Option<Session> = None;
+    let mut use_gpu = q.device != Device::Cpu;
+
+    let mut pass = p.pass.load(Ordering::Relaxed);
+    while pass < target && !stop() {
+        let segs: Vec<u32> =
+            (0..(h * tw) as u32).filter(|i| active[*i as usize / tw / TILE * tw + *i as usize % tw]).collect();
+        // The noise is checked between rounds. A GPU makes a pass in no time, so its rounds grow.
+        let end = match (q.noise_threshold > 0.0, session.is_some()) {
+            (false, _) => target,
+            (_, true) => pass + (pass / 32 * 8).max(8),
+            _ if pass < 32 => 32,
+            _ => (pass / 8 + 1) * 8,
+        }
+        .min(target);
+        let per_pass = segs.len() as u64;
+        let total = per_pass * (end - pass) as u64;
+        let queue = Queue { first_pass: pass, per_pass, left: Mutex::new(vec![(0, total)]) };
+        let done = AtomicU64::new(0);
+        let advance = |samples: u64| {
+            let d = done.fetch_add(samples, Ordering::Relaxed) + samples;
+            let per = per_pass * SEG as u64;
+            p.pass.store((pass + (d / per) as u32).min(end), Ordering::Relaxed);
+            p.rows.store((d % per * h as u64 / per) as usize, Ordering::Relaxed);
+        };
+        let on_cpu = || cpu_loop(sc, film, &queue, &segs, run, &stop, &|n| {
+            p.cpu_samples.fetch_add(n, Ordering::Relaxed);
+            advance(n)
         });
-        if p.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        p.pass.store(pass + 1, Ordering::Relaxed);
-        if q.time_limit_min > 0.0 && start.elapsed().as_secs_f32() > q.time_limit_min * 60.0 {
-            break;
-        }
-        // Adaptive sampling: a tile is switched off once its relative error drops below the threshold.
-        if q.noise_threshold > 0.0 && pass + 1 >= 32 && (pass + 1) % 8 == 0 {
-            let s = film.snapshot();
-            let mean = s.rgb.iter().map(|c| lum(*c)).sum::<f32>() / s.rgb.len() as f32;
-            let err = |t: usize| {
-                let (x0, y0) = (t % tw * TILE, t / tw * TILE);
-                let (mut e, mut n) = (0.0, 0);
-                for y in y0..(y0 + TILE).min(h) {
-                    for x in x0..(x0 + TILE).min(w) {
-                        let i = y * w + x;
-                        e += s.var[i].sqrt() / (lum(s.rgb[i]) + 0.1 * mean + 1e-6);
-                        n += 1;
-                    }
-                }
-                e / n as f32
-            };
-            let raw: Vec<bool> = (0..tw * th).into_par_iter().map(|t| err(t) > q.noise_threshold * 0.01).collect();
-            // Neighbors of noisy tiles are sampled too, otherwise tile borders become visible.
-            for t in 0..tw * th {
-                let (x, y) = ((t % tw) as i32, (t / tw) as i32);
-                active[t] = (-1..=1).any(|j| {
-                    (-1..=1).any(|i| {
-                        let (a, b) = (x + i, y + j);
-                        a >= 0 && b >= 0 && a < tw as i32 && b < th as i32 && raw[b as usize * tw + a as usize]
-                    })
+        std::thread::scope(|scope| {
+            let worker = use_gpu.then(|| {
+                let on_gpu = || gpu_loop(sc, film, &mut session, &queue, &segs, run, p, &stop, &|n| {
+                    p.gpu_samples.fetch_add(n as u64, Ordering::Relaxed);
+                    advance(n as u64)
                 });
+                scope.spawn(on_gpu)
+            });
+            if q.device != Device::Gpu || worker.is_none() {
+                on_cpu();
             }
-            let n = active.iter().filter(|a| **a).count();
+            if let Some(t) = worker {
+                let r = t.join().unwrap_or(Err("the graphics driver failed".into()));
+                if let Err(e) = r {
+                    // The CPU continues alone.
+                    *p.gpu_error.lock().unwrap() = Some(e);
+                    use_gpu = false;
+                }
+            }
+        });
+        if !use_gpu {
+            session = None;
+            if !queue.is_empty() {
+                on_cpu();
+            }
+        }
+        if stop() {
+            break;
+        }
+        pass = end;
+        p.rows.store(0, Ordering::Relaxed);
+        p.pass.store(pass, Ordering::Relaxed);
+
+        // Adaptive sampling: a tile is switched off once its relative error drops below the threshold.
+        if q.noise_threshold > 0.0 && pass >= 32 && pass < target {
+            if let Some(s) = &mut session {
+                if let Err(e) = s.read_film(film) {
+                    *p.gpu_error.lock().unwrap() = Some(e);
+                    (session, use_gpu) = (None, false);
+                }
+            }
+            let n = update_active(&film.snapshot(), q.noise_threshold * 0.01, &mut active);
             p.active.store(n * 1000 / active.len(), Ordering::Relaxed);
             if n == 0 {
                 break;
             }
         }
     }
+    if let Some(mut s) = session {
+        let abort = || p.discard.load(Ordering::Relaxed);
+        if !abort() {
+            if let Err(e) = s.drain(&abort).and_then(|_| s.read_film(film)) {
+                *p.gpu_error.lock().unwrap() = Some(e);
+            }
+        }
+    }
+    film.merge_gpu();
     p.finished.store(true, Ordering::Relaxed);
+}
+
+fn cpu_loop(sc: &Scene, film: &Film, queue: &Queue, segs: &[u32], run: u32, stop: &(dyn Fn() -> bool + Sync), done: &(dyn Fn(u64) + Sync)) {
+    let seed = sc.s.quality.seed as u64;
+    let (w, tw) = (film.w, film.w.div_ceil(SEG));
+    rayon::broadcast(|_| {
+        while let Some((a, b)) = queue.take(4, false) {
+            for i in a..b {
+                if stop() {
+                    return;
+                }
+                let (pass, s) = queue.pass(i);
+                let s = segs[s as usize] as usize;
+                let (x0, y) = (s % tw * SEG, s / tw);
+                let mut buf = [None; SEG];
+                for (x, b) in (x0..w).zip(buf.iter_mut()) {
+                    let salt = (run as u64).wrapping_mul(0xA24B_AED4_963E_E407);
+                    let mut rng = Rng::new((y * w + x) as u64 + 1, (seed << 32 | pass as u64) ^ salt);
+                    // Tent filter with a 1-pixel radius: antialiasing without stair steps.
+                    let tent = |u: f32| if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() };
+                    let (jx, jy) = (0.5 + tent(rng.f()) * 0.75, 0.5 + tent(rng.f()) * 0.75);
+                    let (c, a) = sc.trace(x as f32 + jx, y as f32 + jy, &mut rng);
+                    if c.is_finite() {
+                        *b = Some((c, a));
+                    }
+                }
+                let mut row = film.rows[y].lock().unwrap();
+                for (px, b) in row[x0..].iter_mut().zip(buf) {
+                    if let Some((c, a)) = b {
+                        let m = lum(c);
+                        px.add(&Px { sum: c.into(), alpha: a, lum: m, lum2: m * m, n: 1 });
+                    }
+                }
+                drop(row);
+                done(SEG as u64);
+            }
+        }
+    });
+}
+
+/// Works on the queue with the GPU. On failure everything it took in this round goes back to the queue.
+#[allow(clippy::too_many_arguments)]
+fn gpu_loop(
+    sc: &Scene,
+    film: &Film,
+    session: &mut Option<Session>,
+    queue: &Queue,
+    segs: &[u32],
+    run: u32,
+    p: &Progress,
+    stop: &dyn Fn() -> bool,
+    done: &dyn Fn(u32),
+) -> Result<(), String> {
+    let q = &sc.s.quality;
+    if session.is_none() {
+        // The driver may still be compiling the shader; meanwhile the CPU works.
+        let g = loop {
+            match gpu::get(&q.gpu) {
+                gpu::State::Ready(g) => break g,
+                gpu::State::Failed(e) => return Err(e),
+                gpu::State::Starting if stop() || queue.is_empty() => return Ok(()),
+                gpu::State::Starting => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        *p.gpu_name.lock().unwrap() = g.name.clone();
+        *session = Some(Session::new(g, sc, film, run)?);
+    }
+    let mut taken = vec![];
+    let share = q.device == Device::Both;
+    let r = session.as_mut().unwrap().run(
+        segs,
+        film,
+        |n| {
+            let r = queue.take(n, share)?;
+            taken.push(r);
+            let (pass, at) = queue.pass(r.0);
+            Some((pass, at, (r.1 - r.0) as u32))
+        },
+        stop,
+        done,
+    );
+    if r.is_err() {
+        gpu::forget(&q.gpu);
+        queue.left.lock().unwrap().extend(taken);
+    }
+    r
+}
+
+/// Marks the tiles that are still noisier than `limit`; returns their number.
+fn update_active(s: &Hdr, limit: f32, active: &mut [bool]) -> usize {
+    let (w, h) = (s.w, s.h);
+    let (tw, th) = (w.div_ceil(TILE), h.div_ceil(TILE));
+    let mean = s.rgb.iter().map(|c| lum(*c)).sum::<f32>() / s.rgb.len() as f32;
+    let err = |t: usize| {
+        let (x0, y0) = (t % tw * TILE, t / tw * TILE);
+        let (mut e, mut n) = (0.0, 0);
+        for y in y0..(y0 + TILE).min(h) {
+            for x in x0..(x0 + TILE).min(w) {
+                let i = y * w + x;
+                e += s.var[i].sqrt() / (lum(s.rgb[i]) + 0.1 * mean + 1e-6);
+                n += 1;
+            }
+        }
+        e / n as f32
+    };
+    let raw: Vec<bool> = (0..tw * th).into_par_iter().map(|t| err(t) > limit).collect();
+    // Neighbors of noisy tiles are sampled too, otherwise tile borders become visible.
+    for t in 0..tw * th {
+        let (x, y) = ((t % tw) as i32, (t / tw) as i32);
+        active[t] = (-1..=1).any(|j| {
+            (-1..=1).any(|i| {
+                let (a, b) = (x + i, y + j);
+                a >= 0 && b >= 0 && a < tw as i32 && b < th as i32 && raw[b as usize * tw + a as usize]
+            })
+        });
+    }
+    active.iter().filter(|a| **a).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(s: &Settings, passes: u32) -> (Film, Progress) {
+        let p = Progress::default();
+        let sc = Scene::build(s, &mut Cache::default(), &p).unwrap();
+        let film = Film::new(s.quality.width as usize, s.quality.height as usize);
+        render(&sc, &film, &p, passes);
+        (film, p)
+    }
+    fn small(mut s: Settings, device: Device) -> Settings {
+        let q = &mut s.quality;
+        (q.width, q.height, q.voxel_scale, q.noise_threshold, q.clamp) = (40, 24, 0.12, 0.0, 3.0);
+        q.device = device;
+        s
+    }
+
+    /// Stopping in the middle and continuing must give every pixel all its samples, with fresh random numbers.
+    #[test]
+    fn stop_and_continue() {
+        let s = small(Settings::default(), Device::Cpu);
+        let p = Progress::default();
+        let sc = Scene::build(&s, &mut Cache::default(), &p).unwrap();
+        let film = Film::new(40, 24);
+        std::thread::scope(|t| {
+            t.spawn(|| render(&sc, &film, &p, 100_000));
+            while p.pass.load(Ordering::Relaxed) < 2 {
+                std::thread::yield_now();
+            }
+            p.cancel.store(true, Ordering::Relaxed);
+        });
+        let before: Vec<u32> = film.rows.iter().flat_map(|r| r.lock().unwrap().iter().map(|p| p.n).collect::<Vec<_>>()).collect();
+        let p2 = Progress::default();
+        p2.pass.store(p.pass.load(Ordering::Relaxed), Ordering::Relaxed);
+        let target = p.pass.load(Ordering::Relaxed) + 3;
+        render(&sc, &film, &p2, target);
+        let after: Vec<u32> = film.rows.iter().flat_map(|r| r.lock().unwrap().iter().map(|p| p.n).collect::<Vec<_>>()).collect();
+        assert!(before.iter().zip(&after).all(|(a, b)| a + 3 == *b));
+        assert_eq!(film.runs.load(Ordering::Relaxed), 2);
+    }
+
+    /// The shader and the CPU code must converge to the same picture. Needs Vulkan; a software driver will do.
+    #[test]
+    fn gpu_matches_cpu() {
+        // Set before any GPU call of this process.
+        std::env::set_var("CLOUD_RENDER_SOFTWARE_GPU", "1");
+        if gpu::names().is_empty() {
+            assert!(std::env::var_os("CLOUD_RENDER_REQUIRE_GPU").is_none(), "no Vulkan device");
+            eprintln!("skipped: no Vulkan device");
+            return;
+        }
+        // The solar disk covers a fraction of a pixel in ordinary scenes, so it gets its own close-up.
+        let mut sun = Settings { layers: vec![], ..Default::default() };
+        (sun.camera.yaw, sun.camera.pitch, sun.camera.fov) = (sun.sun.azimuth, sun.sun.elevation, 1.5);
+        let scenes = presets().into_iter().map(|(n, _, s)| (n, s)).chain([("sun", sun)]);
+        for (name, mut s) in scenes {
+            if name != "sun" {
+                s.sun.show_disk = false;
+                // The ground is part of the check: look at the horizon.
+                s.camera.pitch = s.camera.pitch.min(4.0);
+            }
+            if name == "cirrus" {
+                s.camera.projection = Projection::Panorama;
+            }
+            if name == "fog" {
+                s.camera.projection = Projection::Fisheye;
+            }
+            // More samples for a closer look: CLOUD_RENDER_TEST_SPP=4096.
+            let n = std::env::var("CLOUD_RENDER_TEST_SPP").map_or(128, |v| v.parse().unwrap());
+            let (a, _) = frame(&small(s.clone(), Device::Cpu), n);
+            let (b, p) = frame(&small(s, Device::Gpu), n);
+            assert_eq!(*p.gpu_error.lock().unwrap(), None);
+            assert_eq!(p.cpu_samples.load(Ordering::Relaxed), 0);
+            assert!(b.rows.iter().all(|r| r.lock().unwrap().iter().all(|p| p.n == n)), "{name}: lost samples");
+            let (a, b) = (a.snapshot(), b.snapshot());
+            // Blocks of 8x8 pixels: the difference in units of its standard error, and relative.
+            let (mut worst, mut chi, mut blocks) = (0.0f32, 0.0, 0.0);
+            for by in 0..3 {
+                for bx in 0..5 {
+                    let sum = |h: &Hdr| {
+                        let (mut m, mut v) = (0.0, 0.0);
+                        for i in 0..64 {
+                            let k = (by * 8 + i / 8) * 40 + bx * 8 + i % 8;
+                            m += lum(h.rgb[k]) / 64.0;
+                            v += h.var[k] / 4096.0;
+                        }
+                        (m, v)
+                    };
+                    let ((ma, va), (mb, vb)) = (sum(&a), sum(&b));
+                    // 0.3% covers the different rounding of the two implementations.
+                    let z = (ma - mb).abs() / (va + vb + (0.003 * ma).powi(2) + 1e-12).sqrt();
+                    worst = worst.max(z);
+                    chi += z * z;
+                    blocks += 1.0;
+                }
+            }
+            let mean = |h: &Hdr| h.rgb.iter().map(|c| lum(*c)).sum::<f32>() / h.rgb.len() as f32;
+            eprintln!("{name:12} CPU {:.5} GPU {:.5} worst z {worst:.2} chi2 {:.2}", mean(&a), mean(&b), chi / blocks);
+            assert!(worst < 5.0 && chi / blocks < 2.5, "{name}: worst {worst}, chi2 {}", chi / blocks);
+            let d = a.alpha.iter().zip(&b.alpha).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.alpha.len() as f32;
+            assert!(d < 0.02, "{name}: alpha {d}");
+        }
+        stop_with_gpu();
+        lose_gpu();
+    }
+
+    fn counts(f: &Film) -> Vec<u32> {
+        f.rows.iter().flat_map(|r| r.lock().unwrap().iter().map(|p| p.n).collect::<Vec<_>>()).collect()
+    }
+
+    /// After a stop every sample that was started has reached the film.
+    fn stop_with_gpu() {
+        let mut s = small(Settings::default(), Device::Both);
+        s.quality.width = 48;
+        let p = Progress::default();
+        let sc = Scene::build(&s, &mut Cache::default(), &p).unwrap();
+        let film = Film::new(48, 24);
+        std::thread::scope(|t| {
+            t.spawn(|| render(&sc, &film, &p, 100_000));
+            while p.gpu_samples.load(Ordering::Relaxed) < 20_000 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            p.cancel.store(true, Ordering::Relaxed);
+        });
+        let (c, g) = (p.cpu_samples.load(Ordering::Relaxed), p.gpu_samples.load(Ordering::Relaxed));
+        assert!(c > 0 && g > 0);
+        assert_eq!(counts(&film).iter().map(|n| *n as u64).sum::<u64>(), c + g);
+    }
+
+    /// The GPU disappears in the middle: the CPU must finish the frame.
+    fn lose_gpu() {
+        for device in [Device::Both, Device::Gpu] {
+            let s = small(Settings::default(), device);
+            let p = Progress::default();
+            let sc = Scene::build(&s, &mut Cache::default(), &p).unwrap();
+            let film = Film::new(40, 24);
+            std::thread::scope(|t| {
+                t.spawn(|| render(&sc, &film, &p, 400));
+                while p.gpu_samples.load(Ordering::Relaxed) < 20_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if let gpu::State::Ready(g) = gpu::get("") {
+                    g.kill();
+                }
+            });
+            assert!(p.gpu_error.lock().unwrap().is_some(), "the loss went unnoticed");
+            assert!(counts(&film).iter().all(|n| *n >= 400), "{device:?}: holes in the frame");
+        }
+    }
 }

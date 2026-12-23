@@ -12,20 +12,20 @@ const B: usize = 8;
 const N: usize = B + 1;
 const N3: usize = N * N * N;
 const EMPTY: u32 = u32::MAX;
-const DT: usize = 64;
+pub(crate) const DT: usize = 64;
 
 pub struct Volume {
-    origin: Vec3,
-    dims: IVec3,
-    voxel: f32,
-    brick: f32,
-    repeat: bool,
-    index: Vec<u32>,
-    maxd: Vec<f32>,
-    data: Vec<u8>,
-    detail: Vec<u8>,
-    detail_scale: f32,
-    detail_k: f32,
+    pub(crate) origin: Vec3,
+    pub(crate) dims: IVec3,
+    pub(crate) voxel: f32,
+    pub(crate) brick: f32,
+    pub(crate) repeat: bool,
+    pub(crate) index: Vec<u32>,
+    pub(crate) maxd: Vec<f32>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) detail: Vec<u8>,
+    pub(crate) detail_scale: f32,
+    pub(crate) detail_k: f32,
     pub sigma: f32,
     pub albedo: f32,
     /// [exact, without the forward peak, diffuse]

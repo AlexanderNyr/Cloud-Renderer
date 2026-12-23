@@ -30,6 +30,10 @@ fn sample_hg(g: f32, rng: &mut Rng) -> f32 {
 }
 
 impl Phase {
+    /// For the shader: g_hg, g_d, alpha, w_d.
+    pub(crate) fn params(&self) -> [f32; 4] {
+        [self.g_hg, self.g_d, self.alpha, self.w_d]
+    }
     /// `d` is the droplet diameter in µm (the fit is valid for 5-50).
     pub fn mie(d: f32) -> Self {
         let d = d.clamp(5.0, 50.0);

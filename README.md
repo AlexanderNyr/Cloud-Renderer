@@ -1,6 +1,7 @@
 # cloud-renderer
 
-Offline renderer for a single frame of realistic clouds. Written in Rust, runs on the CPU, uses all cores.
+Offline renderer for a single frame of realistic clouds. Written in Rust. The CPU and the graphics card
+work on the frame together.
 
 ![Above the clouds](examples/above.png)
 
@@ -18,7 +19,26 @@ Offline renderer for a single frame of realistic clouds. Written in Rust, runs o
 On Windows you need 64-bit Windows 10/11 and OpenGL (for the window). No installation is required.
 The program is not signed, so SmartScreen may show a warning.
 
-Finished and stopped frames are saved automatically to `renders` next to the program (16-bit PNG + EXR).
+Finished and stopped frames are saved automatically to `renders` next to the program (16-bit PNG + EXR),
+together with their settings (JSON): open that file to repeat or refine the frame.
+
+## CPU and GPU
+
+| "Render on" | Command line | |
+|---|---|---|
+| CPU + GPU (default) | `--device both` | all cores and the graphics card share the samples |
+| CPU only | `--device cpu` | the result is exactly repeatable for the same seed |
+| GPU only | `--device gpu` | the CPU stays free for other work |
+
+- Any card with a Vulkan driver works (NVIDIA, AMD, Intel); on macOS it is Metal. No CUDA is needed.
+- If there is no such card, the scene does not fit into its memory or the driver fails, the CPU finishes the
+  frame alone. The status bar tells why, and shows how the work was divided.
+- With several cards, choose one with "Graphics card" or `--gpu NAME`; `--gpus` lists them.
+- The voxel grid is built on the CPU.
+
+Both run the same algorithm: `src/gpu.wgsl` is a port of the Rust code. Threads and the card take small pieces
+from one queue, so neither waits for the other, and `cargo test` checks that they converge to the same image
+in every built-in scene.
 
 ## Interface languages
 
@@ -51,7 +71,10 @@ so there are no rainbows, glories or halos.
 You need Rust ([rustup.rs](https://rustup.rs)).
 
     cargo build --release        # on Windows or Linux; output in target/release
-    cargo test --release --lib
+    cargo test --release --lib -- --test-threads=1
+
+The GPU tests need Vulkan; a software driver (Mesa lavapipe) is enough, and without one they are skipped.
+With little memory (2 GB), add `-j1`.
 
 Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/release`):
 
@@ -59,6 +82,13 @@ Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/
     rustup target add x86_64-pc-windows-gnu
     cargo zigbuild --release --target x86_64-pc-windows-gnu
 
+Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.2.0` publishes a release
+with the Windows build.
+
 ## Fonts
 
 `assets/fonts` contains subsets of Noto Sans CJK under the SIL Open Font License 1.1 (see `OFL.txt`).
+
+## License
+
+Apache License 2.0, see `LICENSE`.

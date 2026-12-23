@@ -23,6 +23,7 @@ named_enum!(CloudKind {
     Cirrus = "Cirrus",
 });
 named_enum!(GroundKind { Land = "Land", Ocean = "Ocean" });
+named_enum!(Device { Both = "CPU + GPU", Cpu = "CPU only", Gpu = "GPU only" });
 named_enum!(Projection { Perspective = "Perspective", Fisheye = "Fisheye 180°", Panorama = "Panorama 360° (HDRI)" });
 named_enum!(ToneMap { AgX = "AgX (film-like)", Aces = "ACES", Filmic = "Filmic (Hable)", Reinhard = "Reinhard", Linear = "Linear (no compression)" });
 
@@ -231,6 +232,9 @@ pub struct Quality {
     pub clamp: f32,
     pub max_distance_km: f32,
     pub threads: u32,
+    pub device: Device,
+    /// Part of the GPU name; empty picks the fastest one.
+    pub gpu: String,
     pub time_limit_min: f32,
     pub seed: u32,
     /// Voxel density multiplier.
@@ -241,7 +245,7 @@ impl Default for Quality {
     fn default() -> Self {
         Quality {
             width: 1920, height: 1080, spp: 512, max_bounces: 400, exact_orders: 4, diffuse_order: 24, noise_threshold: 1.0,
-            clamp: 40.0, max_distance_km: 120.0, threads: 0, time_limit_min: 0.0, seed: 1, voxel_scale: 1.0,
+            clamp: 40.0, max_distance_km: 120.0, threads: 0, device: Device::Both, gpu: String::new(), time_limit_min: 0.0, seed: 1, voxel_scale: 1.0,
             transparent: false,
         }
     }

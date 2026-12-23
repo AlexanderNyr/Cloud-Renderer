@@ -1,5 +1,5 @@
 //! Command-line version: rendering without a window (servers, batch jobs).
-use cloud_render::{post, render::*, settings::*};
+use cloud_render::{gpu, post, render::*, settings::*};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -18,6 +18,9 @@ CloudRenderCli - renders one frame of clouds
   --noise P           noise threshold, % (adaptive sampling)
   --denoise S         denoising strength, 0-2
   --threads N         number of threads (0 = all)
+  --device D          both (default), cpu or gpu
+  --gpu NAME          part of the GPU name (default: the fastest one)
+  --gpus              list the GPUs
   --set path=value    any setting: --set sun.elevation=12 --set layers.0.lwc=0.8
   --dump FILE         write the resulting settings to JSON and exit
   --list              list the scenes
@@ -39,6 +42,12 @@ fn run() -> Result<(), String> {
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
             print!("{HELP}");
+            return Ok(());
+        }
+        if k == "--gpus" {
+            for n in gpu::names() {
+                println!("{n}");
+            }
             return Ok(());
         }
         if k == "--list" {
@@ -68,6 +77,13 @@ fn run() -> Result<(), String> {
             "--noise" => sets.push(format!("quality.noise_threshold={v}")),
             "--denoise" => sets.push(format!("post.denoise={v}")),
             "--threads" => sets.push(format!("quality.threads={v}")),
+            "--device" => sets.push(format!("quality.device={}", match v.to_lowercase().as_str() {
+                "both" => "Both",
+                "cpu" => "Cpu",
+                "gpu" => "Gpu",
+                _ => return Err(bad(String::new())),
+            })),
+            "--gpu" => sets.push(format!("quality.gpu=\"{}\"", v.replace(['"', '\\'], ""))),
             "--set" => sets.push(v),
             "--dump" => dump = Some(v),
             _ => return Err(format!("unknown option {k}\n\n{HELP}")),
@@ -115,6 +131,13 @@ fn run() -> Result<(), String> {
         }
     });
     eprintln!("\nRender: {:.1} s", t1.elapsed().as_secs_f32());
+    let (c, g) = (p.cpu_samples.load(Ordering::Relaxed) as f64, p.gpu_samples.load(Ordering::Relaxed) as f64);
+    if let Some(e) = &*p.gpu_error.lock().unwrap() {
+        eprintln!("The GPU is not used: {e}");
+    }
+    if g > 0.0 {
+        eprintln!("CPU {:.0}%, {} {:.0}%", 100.0 * c / (c + g), p.gpu_name.lock().unwrap(), 100.0 * g / (c + g));
+    }
     let h = post::denoise(&film.snapshot(), s.post.denoise);
     post::save(&h, &s.post, q.transparent, Path::new(&out))?;
     println!("Saved: {out}");

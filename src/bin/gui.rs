@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Program window: settings on the left, frame on the right. Rendering runs in a separate thread.
-use cloud_render::{post, render::*, settings::*};
+use cloud_render::{gpu, post, render::*, settings::*};
 use cloud_render::i18n::{self, tr, trf};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,10 @@ impl App {
     }
 
     fn start(&mut self, preview: bool, ctx: &egui::Context) {
+        if let Some(j) = &self.job {
+            // The old frame is replaced: no need to finish its paths.
+            j.prog.discard.store(true, Relaxed);
+        }
         self.stop();
         let mut s = self.s.clone();
         if preview {
@@ -502,6 +506,19 @@ impl App {
             num(ui, &mut q.clamp, 0.0..=200.0, "Firefly clamp", "0 turns it off.");
             num(ui, &mut q.max_distance_km, 5.0..=400.0, "Cloud distance, km", "");
             num(ui, &mut q.time_limit_min, 0.0..=1440.0, "Time limit, min (0 = none)", "");
+            combo(ui, "Render on", &mut q.device, Device::ALL, Device::label);
+            let names = gpu::known_names().unwrap_or_default();
+            if q.device != Device::Cpu && names.len() > 1 {
+                let now = if q.gpu.is_empty() { tr("Fastest") } else { q.gpu.as_str() };
+                let mut pick = q.gpu.clone();
+                egui::ComboBox::from_label(tr("Graphics card")).width(200.0).selected_text(now).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pick, String::new(), tr("Fastest"));
+                    for n in names {
+                        ui.selectable_value(&mut pick, n.clone(), n);
+                    }
+                });
+                q.gpu = pick;
+            }
             int(ui, &mut q.threads, 0..=256, "Threads (0 = all but one)", "");
             int(ui, &mut q.seed, 0..=9999, "Noise seed", "");
             ui.checkbox(&mut q.transparent, tr("Transparent background (PNG/EXR alpha)"));
@@ -565,7 +582,7 @@ impl App {
                     }
                 }
             }
-            ui.checkbox(&mut self.autosave, tr("Autosave")).on_hover_text(tr("Finished frames are written as PNG and EXR to the renders folder next to the program."));
+            ui.checkbox(&mut self.autosave, tr("Autosave")).on_hover_text(tr("Finished frames are written as PNG and EXR to the renders folder next to the program, together with their settings (JSON)."));
             ui.separator();
             ui.checkbox(&mut self.fit, tr("Fit"));
             if !self.fit {
@@ -607,6 +624,20 @@ impl App {
                     &[&kind, &pass, &target, &hms(el), &left, &act],
                 )));
             }
+            let (c, g) = (j.prog.cpu_samples.load(Relaxed), j.prog.gpu_samples.load(Relaxed));
+            let error = j.prog.gpu_error.lock().unwrap().clone();
+            let red = error.is_some() && j.settings.quality.device == Device::Gpu;
+            // Always one line, otherwise the picture would jump at every restart of the preview.
+            let t = match error {
+                Some(e) => trf("The GPU is not used: {}", &[&e]),
+                None if g > 0 => {
+                    let k = 100.0 / (c + g) as f32;
+                    let name = j.prog.gpu_name.lock().unwrap().clone();
+                    trf("CPU {}% + {} {}%", &[&(c as f32 * k).round(), &name, &(g as f32 * k).round()])
+                }
+                None => " ".into(),
+            };
+            ui.colored_label(if red { Color32::from_rgb(240, 110, 90) } else { ui.visuals().text_color() }, t);
         }
         if !self.msg.0.is_empty() {
             let c = if self.msg.1 { Color32::from_rgb(240, 110, 90) } else { ui.visuals().text_color() };
@@ -719,6 +750,7 @@ impl eframe::App for App {
                 // Parameters that do not change how the preview looks.
                 (a.spp, a.noise_threshold, a.time_limit_min, a.threads, a.voxel_scale, a.seed) =
                     (b.spp, b.noise_threshold, b.time_limit_min, b.threads, b.voxel_scale, b.seed);
+                (a.device, a.gpu) = (b.device, b.gpu.clone());
             }
         }
         let stale = self.previewed.as_ref() != Some(&cmp);
@@ -748,7 +780,10 @@ impl eframe::App for App {
             if self.autosave {
                 let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
                 let _ = std::fs::create_dir_all(&dir);
+                let settings = self.job.as_ref().map(|j| Settings { post: self.s.post.clone(), ..j.settings.clone() });
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                // With its settings next to it, the frame can always be repeated or refined.
+                let _ = std::fs::write(dir.join(format!("cloud_{t}.json")), serde_json::to_string_pretty(&settings).unwrap());
                 self.save_to(vec![dir.join(format!("cloud_{t}.exr")), dir.join(format!("cloud_{t}.png"))], ctx);
             }
         }
@@ -779,6 +814,8 @@ fn set_fonts(ctx: &egui::Context) {
 
 fn main() -> eframe::Result {
     i18n::load();
+    // Asking the drivers may take a while, so it happens in the background.
+    std::thread::spawn(gpu::names);
     let o = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 560.0]),
         ..Default::default()

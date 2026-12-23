@@ -16,21 +16,21 @@ const EW: usize = 512;
 const EH: usize = 256;
 
 pub struct Atmosphere {
-    ray: Vec3,
-    mie_s: f32,
-    mie_e: f32,
-    ozone: Vec3,
-    mie_h: f32,
-    mie_g: f32,
+    pub(crate) ray: Vec3,
+    pub(crate) mie_s: f32,
+    pub(crate) mie_e: f32,
+    pub(crate) ozone: Vec3,
+    pub(crate) mie_h: f32,
+    pub(crate) mie_g: f32,
     pub sun_dir: Vec3,
     pub sun_e: Vec3,
     pub sun_cos: f32,
-    sun_r: f32,
-    ground: Vec3,
-    ms_gain: f32,
-    trans: Vec<Vec3>,
-    ms: Vec<Vec3>,
-    env: Vec<Vec3>,
+    pub(crate) sun_r: f32,
+    pub(crate) ground: Vec3,
+    pub(crate) ms_gain: f32,
+    pub(crate) trans: Vec<Vec3>,
+    pub(crate) ms: Vec<Vec3>,
+    pub(crate) env: Vec<Vec3>,
 }
 
 struct Local {
@@ -284,7 +284,8 @@ impl Atmosphere {
         let dark = Vec3::new(0.40, 0.50, 0.65);
         let l = Vec3::ONE - dark * (1.0 - m);
         let norm = Vec3::ONE - dark / 3.0;
-        self.sun_e / (2.0 * PI * (1.0 - self.sun_cos).max(1e-9)) * l / norm
+        // 1-cos written through the half angle keeps its digits in f32.
+        self.sun_e / (4.0 * PI * (self.sun_r * 0.5).sin().powi(2)) * l / norm
     }
     pub fn sample_sun(&self, rng: &mut Rng) -> Vec3 {
         // sin² instead of 1-cos: the disk is small and f32 loses digits in cos.
