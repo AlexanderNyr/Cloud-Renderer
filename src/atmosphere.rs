@@ -1,0 +1,305 @@
+//! Spherical atmosphere: Rayleigh + aerosol + ozone, multiple scattering (after Hillaire 2020).
+//! Inside this module the unit of length is the kilometer.
+use crate::noise::{lerp, smoothstep};
+use crate::rng::Rng;
+use crate::settings::{Atmosphere as Cfg, SunCfg};
+use glam::Vec3;
+use rayon::prelude::*;
+use std::f32::consts::PI;
+
+pub const RG: f64 = 6360.0;
+const TOP: f64 = 100.0;
+const TW: usize = 256;
+const TH: usize = 64;
+const MS: usize = 32;
+const EW: usize = 512;
+const EH: usize = 256;
+
+pub struct Atmosphere {
+    ray: Vec3,
+    mie_s: f32,
+    mie_e: f32,
+    ozone: Vec3,
+    mie_h: f32,
+    mie_g: f32,
+    pub sun_dir: Vec3,
+    pub sun_e: Vec3,
+    pub sun_cos: f32,
+    sun_r: f32,
+    ground: Vec3,
+    ms_gain: f32,
+    trans: Vec<Vec3>,
+    ms: Vec<Vec3>,
+    env: Vec<Vec3>,
+}
+
+struct Local {
+    ray: Vec3,
+    mie: f32,
+    ext: Vec3,
+}
+
+/// Altitude after travelling `t` along a ray with zenith cosine `mu` (f64, otherwise meters are lost).
+#[inline(always)]
+fn advance(h0: f64, mu: f64, t: f64) -> f64 {
+    let r0 = RG + h0;
+    let q = t * t + 2.0 * r0 * t * mu;
+    let r = (r0 * r0 + q).max(0.0).sqrt();
+    h0 + q / (r + r0)
+}
+
+/// Distances to the ground and to the top of the atmosphere.
+pub fn limits(h: f64, mu: f64) -> (Option<f64>, f64) {
+    let r = RG + h;
+    let b = r * mu;
+    let cg = h * (RG + r);
+    let dg = b * b - cg;
+    let g = if mu < 0.0 && dg >= 0.0 {
+        // Numerically stable form of the smaller root.
+        Some(cg / (-b + dg.sqrt()))
+    } else {
+        None
+    };
+    let ct = (h - TOP) * (r + RG + TOP);
+    (g, -b + (b * b - ct).max(0.0).sqrt())
+}
+
+impl Atmosphere {
+    pub fn new(c: &Cfg, s: &SunCfg, cloud_alt_km: f32) -> Self {
+        let el = s.elevation.to_radians();
+        let az = s.azimuth.to_radians();
+        let sun_dir = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos());
+        let sun_r = (s.angular_diameter * 0.5).max(0.02).to_radians();
+        let mut a = Atmosphere {
+            ray: Vec3::new(5.802e-3, 13.558e-3, 33.1e-3) * c.rayleigh,
+            mie_s: 3.996e-3 * c.haze,
+            mie_e: 4.44e-3 * c.haze,
+            ozone: Vec3::new(0.650e-3, 1.881e-3, 0.085e-3) * c.ozone,
+            mie_h: c.haze_height.max(0.05),
+            mie_g: c.haze_g.clamp(0.0, 0.98),
+            sun_dir,
+            sun_e: Vec3::from(s.color) * s.intensity * 10.0,
+            sun_cos: sun_r.cos(),
+            sun_r,
+            ground: Vec3::from(c.ground_albedo),
+            ms_gain: c.multi_scatter,
+            trans: vec![],
+            ms: vec![],
+            env: vec![],
+        };
+        a.trans = (0..TW * TH)
+            .into_par_iter()
+            .map(|i| {
+                let h = ((i / TW) as f64 / (TH - 1) as f64).powi(2) * TOP;
+                let mh = Self::horizon(h);
+                let v = (i % TW) as f64 / (TW - 1) as f64;
+                let mu = mh + (1.0 - mh) * v * v;
+                let end = limits(h, mu).1;
+                let n = 200;
+                let mut od = Vec3::ZERO;
+                for k in 0..n {
+                    let (x0, x1) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
+                    let (t0, t1) = (end * x0 * x0, end * x1 * x1);
+                    od += a.local(advance(h, mu, 0.5 * (t0 + t1)).max(0.0) as f32).ext * (t1 - t0) as f32;
+                }
+                (-od).exp()
+            })
+            .collect();
+        a.ms = (0..MS * MS)
+            .into_par_iter()
+            .map(|i| {
+                let h = ((i / MS) as f64 + 0.5) / MS as f64 * TOP;
+                let ms = (i % MS) as f32 / (MS - 1) as f32 * 2.0 - 1.0;
+                a.compute_ms(h.max(0.01), ms)
+            })
+            .collect();
+        a.env = (0..EW * EH)
+            .into_par_iter()
+            .map(|i| {
+                let d = Self::env_dir((i % EW) as f32 + 0.5, (i / EW) as f32);
+                let mut rng = Rng::new(i as u64, 77);
+                a.sky(cloud_alt_km, d, &mut rng, 64)
+            })
+            .collect();
+        a
+    }
+
+    fn horizon(h: f64) -> f64 {
+        let r = RG / (RG + h);
+        -(1.0 - r * r).max(0.0).sqrt()
+    }
+
+    #[inline(always)]
+    fn local(&self, h: f32) -> Local {
+        let ray = self.ray * (-h / 8.0).exp();
+        let m = (-h / self.mie_h).exp();
+        let oz = (1.0 - (h - 25.0).abs() / 15.0).max(0.0);
+        Local { ray, mie: self.mie_s * m, ext: ray + Vec3::splat(self.mie_e * m) + self.ozone * oz }
+    }
+
+    /// Transmittance from a point to the Sun, including the planet's shadow.
+    pub fn sun_t(&self, h: f32, mu: f32) -> Vec3 {
+        let h = (h as f64).clamp(0.0, TOP);
+        let mh = Self::horizon(h);
+        let r = self.sun_r as f64;
+        let vis = smoothstep(-1.0, 1.0, ((mu as f64 - mh) / r) as f32);
+        if vis <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let v = ((mu as f64 - mh) / (1.0 - mh)).clamp(0.0, 1.0).sqrt() as f32;
+        let y = (h / TOP).sqrt() as f32;
+        bilinear(&self.trans, TW, TH, v * (TW - 1) as f32, y * (TH - 1) as f32) * vis
+    }
+    /// Irradiance from direct sunlight at altitude `alt` (m).
+    pub fn sun_at(&self, alt: f32) -> Vec3 {
+        self.sun_e * self.sun_t(alt * 1e-3, self.sun_dir.y)
+    }
+    fn ms_at(&self, h: f32, mu: f32) -> Vec3 {
+        bilinear(&self.ms, MS, MS, (mu * 0.5 + 0.5) * (MS - 1) as f32, h / TOP as f32 * MS as f32 - 0.5)
+            * self.ms_gain
+    }
+
+    fn compute_ms(&self, h0: f64, mus: f32) -> Vec3 {
+        let sun = Vec3::new((1.0 - mus * mus).max(0.0).sqrt(), mus, 0.0);
+        let (mut l2, mut f) = (Vec3::ZERO, Vec3::ZERO);
+        let n = 16;
+        for i in 0..n * n {
+            let mu = 1.0 - 2.0 * ((i / n) as f32 + 0.5) / n as f32;
+            let ph = 2.0 * PI * ((i % n) as f32 + 0.5) / n as f32;
+            let s = (1.0 - mu * mu).sqrt();
+            let d = Vec3::new(s * ph.cos(), mu, s * ph.sin());
+            let (g, top) = limits(h0, mu as f64);
+            let end = g.unwrap_or(top);
+            let mut t = Vec3::ONE;
+            let steps = 30;
+            let ds = end / steps as f64;
+            for k in 0..steps {
+                let x = (k as f64 + 0.5) * ds;
+                let h = advance(h0, mu as f64, x).max(0.0);
+                let l = self.local(h as f32);
+                let ms = ((RG + h0) as f32 * mus + x as f32 * d.dot(sun)) / (RG + h) as f32;
+                let st = (-l.ext * ds as f32).exp();
+                let int = (Vec3::ONE - st) / l.ext.max(Vec3::splat(1e-9)) * t;
+                let sc = l.ray + Vec3::splat(l.mie);
+                l2 += int * sc * self.sun_t(h as f32, ms) / (4.0 * PI);
+                f += int * sc;
+                t *= st;
+            }
+            if g.is_some() {
+                let ms = ((RG + h0) as f32 * mus + end as f32 * d.dot(sun)) / RG as f32;
+                l2 += t * self.ground / PI * ms.max(0.0) * self.sun_t(0.0, ms);
+            }
+        }
+        let k = 1.0 / (n * n) as f32;
+        l2 * k / (Vec3::ONE - f * k)
+    }
+
+    /// In-scattered light and transmittance over the segment [0, dist] km.
+    /// `shadow(t_km)` is the visibility of the Sun through clouds from a point on the ray; it is called once
+    /// at a random point picked in proportion to its contribution.
+    pub fn segment(
+        &self,
+        alt_km: f32,
+        d: Vec3,
+        dist: f64,
+        steps: usize,
+        rng: &mut Rng,
+        shadow: Option<&mut dyn FnMut(f32, &mut Rng) -> f32>,
+    ) -> (Vec3, Vec3) {
+        let h0 = alt_km as f64;
+        let mu0 = d.y as f64;
+        let r0 = RG + h0;
+        let c = d.dot(self.sun_dir);
+        let pr = 3.0 / (16.0 * PI) * (1.0 + c * c);
+        let g = self.mie_g;
+        let k = 1.0 + g * g - 2.0 * g * c;
+        let pm = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * k * k.sqrt());
+        let (mut t, mut single, mut multi) = (Vec3::ONE, Vec3::ZERO, Vec3::ZERO);
+        let mut cum = 0.0f32;
+        let mut pick: Option<(f32, f32)> = None;
+        let jit = rng.f() as f64;
+        for i in 0..steps {
+            let (x0, x1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
+            let (t0, t1) = (dist * x0 * x0, dist * x1 * x1);
+            let tm = lerp(t0 as f32, t1 as f32, 0.25 + 0.5 * jit as f32) as f64;
+            let h = advance(h0, mu0, tm).clamp(0.0, TOP);
+            let l = self.local(h as f32);
+            let dt = (t1 - t0) as f32;
+            let st = (-l.ext * dt).exp();
+            let int = (Vec3::ONE - st) / l.ext.max(Vec3::splat(1e-9)) * t;
+            let ms = ((r0 * self.sun_dir.y as f64 + tm * c as f64) / (RG + h)) as f32;
+            let s = int * (l.ray * pr + Vec3::splat(l.mie * pm)) * self.sun_t(h as f32, ms) * self.sun_e;
+            multi += int * (l.ray + Vec3::splat(l.mie)) * self.ms_at(h as f32, ms) * self.sun_e;
+            single += s;
+            let w = s.element_sum();
+            cum += w;
+            if shadow.is_some() && w > 0.0 && rng.f() * cum < w {
+                pick = Some((lerp(t0 as f32, t1 as f32, rng.f()), w));
+            }
+            t *= st;
+        }
+        if let (Some(f), Some((tp, _))) = (shadow, pick) {
+            single *= f(tp, rng);
+        }
+        (t, single + multi)
+    }
+
+    /// Full sky radiance (without the solar disk); below the horizon, the lit ground seen through haze.
+    pub fn sky(&self, alt_km: f32, d: Vec3, rng: &mut Rng, steps: usize) -> Vec3 {
+        let (g, top) = limits(alt_km as f64, d.y as f64);
+        let end = g.unwrap_or(top);
+        let (t, mut l) = self.segment(alt_km, d, end, steps, rng, None);
+        if g.is_some() {
+            let mus = self.sun_dir.y;
+            let e = self.sun_e * (self.sun_t(0.0, mus) * mus.max(0.0) + self.ms_at(0.0, mus) * PI);
+            l += t * self.ground / PI * e;
+        }
+        l
+    }
+
+    fn env_dir(x: f32, y: f32) -> Vec3 {
+        let v = y / (EH - 1) as f32 * 2.0 - 1.0;
+        let el = v * v.abs() * PI * 0.5;
+        let az = x / EW as f32 * 2.0 * PI;
+        Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos())
+    }
+    /// Precomputed sky at cloud altitude, used to light secondary rays.
+    pub fn env(&self, d: Vec3) -> Vec3 {
+        let v = d.y.clamp(-1.0, 1.0).asin() / (PI * 0.5);
+        let y = (v.signum() * v.abs().sqrt() * 0.5 + 0.5) * (EH - 1) as f32;
+        let x = d.x.atan2(d.z) / (2.0 * PI) * EW as f32 - 0.5;
+        let x = x.rem_euclid(EW as f32);
+        let (xi, yi) = (x as usize % EW, (y as usize).min(EH - 2));
+        let (fx, fy) = (x.fract(), y - yi as f32);
+        let g = |a: usize, b: usize| self.env[b * EW + a % EW];
+        g(xi, yi).lerp(g(xi + 1, yi), fx).lerp(g(xi, yi + 1).lerp(g(xi + 1, yi + 1), fx), fy)
+    }
+    /// Radiance of the solar disk with limb darkening (without the atmosphere).
+    pub fn disk(&self, d: Vec3) -> Vec3 {
+        let ang = d.cross(self.sun_dir).length().min(1.0).asin();
+        if d.dot(self.sun_dir) <= 0.0 || ang > self.sun_r {
+            return Vec3::ZERO;
+        }
+        let m = (1.0 - (ang / self.sun_r).powi(2)).max(0.0).sqrt();
+        let dark = Vec3::new(0.40, 0.50, 0.65);
+        let l = Vec3::ONE - dark * (1.0 - m);
+        let norm = Vec3::ONE - dark / 3.0;
+        self.sun_e / (2.0 * PI * (1.0 - self.sun_cos).max(1e-9)) * l / norm
+    }
+    pub fn sample_sun(&self, rng: &mut Rng) -> Vec3 {
+        // sin² instead of 1-cos: the disk is small and f32 loses digits in cos.
+        let s = self.sun_r * rng.f().sqrt();
+        let phi = 2.0 * PI * rng.f();
+        let (a, b) = self.sun_dir.any_orthonormal_pair();
+        (self.sun_dir + (a * phi.cos() + b * phi.sin()) * s).normalize()
+    }
+}
+
+fn bilinear(v: &[Vec3], w: usize, h: usize, x: f32, y: f32) -> Vec3 {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (xi, yi) = ((x as usize).min(w - 2), (y as usize).min(h - 2));
+    let (fx, fy) = (x - xi as f32, y - yi as f32);
+    let i = yi * w + xi;
+    v[i].lerp(v[i + 1], fx).lerp(v[i + w].lerp(v[i + w + 1], fx), fy)
+}

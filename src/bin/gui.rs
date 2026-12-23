@@ -1,0 +1,796 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+//! Program window: settings on the left, frame on the right. Rendering runs in a separate thread.
+use cloud_render::{post, render::*, settings::*};
+use cloud_render::i18n::{self, tr, trf};
+use eframe::egui::{self, Color32, RichText, Ui};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Job {
+    id: u64,
+    preview: bool,
+    settings: Settings,
+    film: Arc<Film>,
+    prog: Arc<Progress>,
+    scene: Arc<Mutex<Option<Arc<Scene>>>>,
+    failed: Arc<Mutex<Option<String>>>,
+    done: Arc<AtomicBool>,
+    start: Instant,
+    /// Passes already done at the start (for the time estimate when continuing).
+    first_pass: u32,
+    took: Option<Duration>,
+}
+
+struct Developed {
+    job: u64,
+    preview: bool,
+    img: egui::ColorImage,
+    hdr: Arc<Hdr>,
+    /// Denoising key: skip the work if the frame and the strength are unchanged.
+    key: (u64, u32, u32),
+    took: Duration,
+}
+
+struct App {
+    s: Settings,
+    job: Option<Job>,
+    next_id: u64,
+    cache: Arc<Mutex<Cache>>,
+    tex: Option<egui::TextureHandle>,
+    shown: Option<Developed>,
+    rx: mpsc::Receiver<Developed>,
+    tx: mpsc::Sender<Developed>,
+    busy: bool,
+    dirty: bool,
+    last_dev: Instant,
+    live: bool,
+    previewed: Option<Settings>,
+    changed_at: Instant,
+    autosave: bool,
+    saved_job: u64,
+    layer: usize,
+    fit: bool,
+    zoom: f32,
+    msg: (String, bool),
+    saved: Arc<Mutex<Option<(String, bool)>>>,
+    preset: &'static str,
+    more: u32,
+}
+
+fn threads(n: u32) -> usize {
+    if n > 0 {
+        return n as usize;
+    }
+    // Leave one core for the system and the window.
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1)
+}
+
+impl App {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        App {
+            s: Settings::default(),
+            job: None,
+            next_id: 1,
+            cache: Default::default(),
+            tex: None,
+            shown: None,
+            rx,
+            tx,
+            busy: false,
+            dirty: false,
+            last_dev: Instant::now(),
+            live: true,
+            previewed: None,
+            changed_at: Instant::now(),
+            autosave: true,
+            saved_job: 0,
+            layer: 0,
+            fit: true,
+            zoom: 1.0,
+            msg: (String::new(), false),
+            saved: Default::default(),
+            preset: "Summer cumulus",
+            more: 512,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.done.load(Relaxed))
+    }
+    fn final_running(&self) -> bool {
+        self.running() && self.job.as_ref().is_some_and(|j| !j.preview)
+    }
+    fn stop(&self) {
+        if let Some(j) = &self.job {
+            j.prog.cancel.store(true, Relaxed);
+        }
+    }
+
+    fn start(&mut self, preview: bool, ctx: &egui::Context) {
+        self.stop();
+        let mut s = self.s.clone();
+        if preview {
+            let k = (480.0 / s.quality.width.max(s.quality.height) as f32).min(1.0);
+            s.quality.width = ((s.quality.width as f32 * k) as u32).max(16);
+            s.quality.height = ((s.quality.height as f32 * k) as u32).max(16);
+            s.quality.spp = 48;
+            s.quality.voxel_scale = 0.35;
+            s.quality.noise_threshold = 0.0;
+            s.quality.time_limit_min = 0.0;
+        }
+        self.previewed = Some(self.s.clone());
+        let film = Arc::new(Film::new(s.quality.width as usize, s.quality.height as usize));
+        self.next_id += 1;
+        self.job = Some(Job {
+            id: self.next_id,
+            preview,
+            film,
+            prog: Default::default(),
+            scene: Default::default(),
+            failed: Default::default(),
+            done: Default::default(),
+            start: Instant::now(),
+            first_pass: 0,
+            took: None,
+            settings: s,
+        });
+        self.msg.0.clear();
+        let target = self.job.as_ref().unwrap().settings.quality.spp.max(1);
+        self.spawn(target, ctx);
+    }
+
+    /// Continue a finished or stopped frame for another `n` samples.
+    fn extend(&mut self, n: u32, ctx: &egui::Context) {
+        let Some(j) = &mut self.job else { return };
+        let old = j.prog.pass.load(Relaxed);
+        let p = Progress::default();
+        p.pass.store(old, Relaxed);
+        j.prog = Arc::new(p);
+        j.done = Default::default();
+        j.start = Instant::now();
+        j.first_pass = old;
+        j.took = None;
+        self.saved_job = 0;
+        self.spawn(old + n, ctx);
+    }
+
+    fn spawn(&mut self, target: u32, ctx: &egui::Context) {
+        let j = self.job.as_ref().unwrap();
+        let (s, film, prog, slot, failed, done) =
+            (j.settings.clone(), j.film.clone(), j.prog.clone(), j.scene.clone(), j.failed.clone(), j.done.clone());
+        let (cache, ctx) = (self.cache.clone(), ctx.clone());
+        prog.target.store(target, Relaxed);
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads(s.quality.threads))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                pool.install(|| {
+                    let have = slot.lock().unwrap().clone();
+                    let sc = match have {
+                        Some(sc) => sc,
+                        None => {
+                            // The cache is shared: a new render waits until the cancelled one releases it.
+                            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            match Scene::build(&s, &mut c, &prog) {
+                                Some(sc) => {
+                                    let sc = Arc::new(sc);
+                                    *slot.lock().unwrap() = Some(sc.clone());
+                                    sc
+                                }
+                                None => return Ok(()),
+                            }
+                        }
+                    };
+                    render(&sc, &film, &prog, target);
+                    Ok::<(), String>(())
+                })
+            }));
+            let e = match r {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(p) => Some(
+                    p.downcast_ref::<String>().cloned().or(p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or(tr("render failure").into()),
+                ),
+            };
+            *failed.lock().unwrap() = e;
+            done.store(true, Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Develops the current frame in the background so the window does not freeze at 4K.
+    fn develop(&mut self, ctx: &egui::Context) {
+        let Some(j) = &self.job else { return };
+        let pass = j.prog.pass.load(Relaxed);
+        if self.busy || (pass == 0 && j.prog.rows.load(Relaxed) == 0) {
+            return;
+        }
+        self.busy = true;
+        self.dirty = false;
+        self.last_dev = Instant::now();
+        let finished = j.done.load(Relaxed);
+        let (id, preview, film, p) = (j.id, j.preview, j.film.clone(), self.s.post.clone());
+        // The preview is always slightly denoised, the final frame only after rendering.
+        let strength = if preview { p.denoise.max(0.6) } else if finished { p.denoise } else { 0.0 };
+        let key = (id, if finished { pass } else { u32::MAX }, strength.to_bits());
+        let cached = self.shown.as_ref().filter(|d| finished && d.key == key).map(|d| d.hdr.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let hdr = cached.unwrap_or_else(|| Arc::new(post::denoise(&film.snapshot(), strength)));
+            let c = post::develop(&hdr, &p);
+            let px = c
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let v = *c * 255.0 + 0.5;
+                    let a = hdr.alpha[i];
+                    if a >= 0.999 {
+                        return Color32::from_rgb(v.x as u8, v.y as u8, v.z as u8);
+                    }
+                    // Transparency is shown over a checkerboard.
+                    let b = if (i % hdr.w / 12 + i / hdr.w / 12) % 2 == 0 { 70.0 } else { 95.0 };
+                    let m = v * a + b * (1.0 - a);
+                    Color32::from_rgb(m.x as u8, m.y as u8, m.z as u8)
+                })
+                .collect();
+            let img = egui::ColorImage { size: [hdr.w, hdr.h], pixels: px };
+            let _ = tx.send(Developed { job: id, preview, img, hdr, key, took: t.elapsed() });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Saving in the background: denoising and compressing 4K takes seconds.
+    fn save_to(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let Some(j) = &self.job else { return };
+        let (film, p, alpha) = (j.film.clone(), self.s.post.clone(), j.settings.quality.transparent);
+        let (slot, ctx) = (self.saved.clone(), ctx.clone());
+        self.msg = (tr("Saving…").into(), false);
+        std::thread::spawn(move || {
+            let h = post::denoise(&film.snapshot(), p.denoise);
+            let mut m = (String::new(), false);
+            for path in &paths {
+                m = match post::save(&h, &p, alpha, path) {
+                    Ok(()) => (trf("Saved: {}", &[&path.display()]), false),
+                    Err(e) => (trf("Could not save {}: {}", &[&path.display(), &e]), true),
+                };
+                if m.1 {
+                    break;
+                }
+            }
+            *slot.lock().unwrap() = Some(m);
+            ctx.request_repaint();
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            // Native names are recognizable in any current language.
+            let mut lang = i18n::current();
+            ui.label("Language");
+            egui::ComboBox::from_id_salt("language").width(160.0).height(320.0).selected_text(i18n::LANGS[lang].name).show_ui(ui, |ui| {
+                for (i, l) in i18n::LANGS.iter().enumerate() {
+                    ui.selectable_value(&mut lang, i, l.name);
+                }
+            });
+            if lang != i18n::current() {
+                i18n::set(lang);
+                i18n::store();
+                set_fonts(ui.ctx());
+                self.msg.0.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Scene"));
+            egui::ComboBox::from_id_salt("preset").width(250.0).selected_text(tr(self.preset)).show_ui(ui, |ui| {
+                for (_, name, s) in presets() {
+                    if ui.selectable_label(self.preset == name, tr(name)).clicked() {
+                        // Keep the user's quality and resolution.
+                        let q = self.s.quality.clone();
+                        self.s = Settings { quality: q, ..s };
+                        self.preset = name;
+                        self.layer = 0;
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.button(tr("Open settings…")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).pick_file() {
+                    let r = std::fs::read_to_string(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()));
+                    match r {
+                        Ok(s) => {
+                            self.s = s;
+                            self.layer = 0;
+                            self.preset = "Custom";
+                        }
+                        Err(e) => self.msg = (trf("Could not open the file: {}", &[&e]), true),
+                    }
+                }
+            }
+            if ui.button(tr("Save settings…")).clicked() {
+                if let Some(p) =
+                    rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).set_file_name("cloud.json").save_file()
+                {
+                    let r = std::fs::write(&p, serde_json::to_string_pretty(&self.s).unwrap());
+                    self.msg = match r {
+                        Ok(()) => (trf("Saved: {}", &[&p.display()]), false),
+                        Err(e) => (trf("Could not save {}: {}", &[&p.display(), &e]), true),
+                    };
+                }
+            }
+        });
+        ui.separator();
+
+        let s = &mut self.s;
+        section(ui, "Clouds", true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..s.layers.len() {
+                    ui.selectable_value(&mut self.layer, i, trf("Layer {}", &[&(i + 1)]));
+                }
+                if s.layers.len() < 4 && ui.button(tr("+ layer")).clicked() {
+                    s.layers.push(CloudLayer::of(CloudKind::Cirrus));
+                    self.layer = s.layers.len() - 1;
+                }
+                if !s.layers.is_empty() && ui.button(tr("Delete")).clicked() {
+                    s.layers.remove(self.layer.min(s.layers.len() - 1));
+                    self.layer = 0;
+                }
+            });
+            let i = self.layer.min(s.layers.len().saturating_sub(1));
+            let Some(l) = s.layers.get_mut(i) else {
+                ui.label(tr("No layers: clear sky."));
+                return;
+            };
+            ui.checkbox(&mut l.enabled, tr("Layer enabled"));
+            let old = l.kind;
+            combo(ui, "Type", &mut l.kind, CloudKind::ALL, CloudKind::label);
+            if l.kind != old {
+                *l = CloudLayer { seed: l.seed, enabled: l.enabled, ..CloudLayer::of(l.kind) };
+            }
+            let hero = matches!(l.kind, CloudKind::Cumulus | CloudKind::Cumulonimbus);
+            let layered = matches!(l.kind, CloudKind::Stratocumulus | CloudKind::Altocumulus | CloudKind::Stratus);
+            let cirrus = l.kind == CloudKind::Cirrus;
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut l.seed).prefix(tr("Variant ")));
+                if ui.button(tr("New shape")).clicked() {
+                    l.seed = l.seed.wrapping_mul(1664525).wrapping_add(1013904223) % 100_000;
+                }
+            });
+            ui.label(RichText::new(tr("Size and position")).strong());
+            num(ui, &mut l.base_alt, 0.0..=14000.0, "Base altitude, m", "");
+            num(ui, &mut l.height, 50.0..=14000.0, "Vertical thickness, m", "");
+            num(ui, &mut l.width, 100.0..=20000.0, if hero { "Width, m" } else { "Cloud / cell size, m" }, "");
+            if hero {
+                num(ui, &mut l.pos_x, -30000.0..=30000.0, "Offset right, m", "");
+                num(ui, &mut l.pos_z, -30000.0..=30000.0, "Offset away, m", "");
+            } else {
+                num(ui, &mut l.coverage, 0.0..=1.0, "Sky coverage", "");
+                num(ui, &mut l.domain_km, 2.0..=80.0, "Tile size, km", "One tile is voxelized. A smaller tile gives finer clouds but more visible repetition.");
+                ui.checkbox(&mut l.repeat, tr("Repeat to the horizon"));
+            }
+            if !layered && !cirrus {
+                int(ui, &mut l.turrets, 1..=60, "Convective towers", "");
+            }
+            num(ui, &mut l.shear, 0.0..=6000.0, "Wind shear, m", "How far the top is shifted from the base.");
+            num(ui, &mut l.wind_dir, 0.0..=360.0, "Wind direction, °", "");
+            if !cirrus {
+                ui.label(RichText::new(tr("Texture")).strong());
+                num(ui, &mut l.billow_size, 20.0..=3000.0, "Billow size, m", "");
+                num(ui, &mut l.billow_strength, 0.0..=1.5, "Billow strength", "How strongly the billows bulge out.");
+                int(ui, &mut l.octaves, 1..=9, "Detail octaves", "Each octave adds billows half the size.");
+                num(ui, &mut l.gain, 0.2..=0.85, "Fine detail weight", "");
+                num(ui, &mut l.warp, 0.0..=1.5, "Turbulence", "Swirls the shape.");
+                num(ui, &mut l.edge, 2.0..=300.0, "Edge softness, m", "");
+                num(ui, &mut l.wisp, 0.0..=1.0, "Wispiness", "Share of ragged, evaporating edges.");
+                num(ui, &mut l.base_rough, 0.0..=400.0, "Base roughness, m", "");
+            }
+            num(ui, &mut l.detail, 0.0..=1.0, "Edge micro-detail", "Erosion finer than a voxel, evaluated while rendering.");
+            ui.label(RichText::new(tr("Physics")).strong());
+            log(ui, &mut l.lwc, 0.001..=5.0, "Water content, g/m³", "Cumulus 0.3–1, thunderstorms 1–3, stratus 0.1–0.3, cirrus 0.01–0.05.");
+            num(ui, &mut l.droplet, 5.0..=50.0, "Droplet diameter, µm", "Sets the Mie phase function and the density: small droplets make a cloud whiter and denser.");
+            num(ui, &mut l.adiabatic, 0.0..=1.0, "Water increase with height", "1 is a nearly adiabatic profile with a more transparent base.");
+            log(ui, &mut l.absorption, 0.0..=0.1, "Absorption (soot)", "0 is pure water. 0.001 already darkens a thick cloud noticeably.");
+            int(ui, &mut l.voxels, 64..=3072, "Voxels along the longest side", "Memory and build time grow roughly as the square to the cube.");
+        });
+
+        section(ui, "Sun", true, |ui| {
+            let a = &mut s.sun;
+            num(ui, &mut a.elevation, -8.0..=90.0, "Height above the horizon, °", "Below 6° it is sunset.");
+            num(ui, &mut a.azimuth, -180.0..=360.0, "Azimuth, °", "0 is behind the cloud (backlight), 90 on the right, 180 behind the camera.");
+            log(ui, &mut a.intensity, 0.01..=20.0, "Brightness", "");
+            num(ui, &mut a.angular_diameter, 0.1..=10.0, "Angular diameter, °", "The real Sun is 0.533°. Larger means softer shadows.");
+            ui.horizontal(|ui| {
+                ui.color_edit_button_rgb(&mut a.color);
+                ui.label(tr("Color above the atmosphere"));
+            });
+            ui.checkbox(&mut a.show_disk, tr("Show the disk"));
+        });
+
+        section(ui, "Atmosphere", false, |ui| {
+            let a = &mut s.atmosphere;
+            num(ui, &mut a.haze, 0.0..=20.0, "Haze (aerosol)", "1 is a clear day, 5 and above is murk.");
+            num(ui, &mut a.haze_height, 0.1..=6.0, "Haze layer height, km", "");
+            num(ui, &mut a.haze_g, 0.0..=0.95, "Haze directionality", "Higher values give a brighter glow around the Sun.");
+            num(ui, &mut a.rayleigh, 0.0..=5.0, "Rayleigh scattering", "Blue of the sky and red of the sunset.");
+            num(ui, &mut a.ozone, 0.0..=5.0, "Ozone", "Depth of blue at twilight.");
+            num(ui, &mut a.multi_scatter, 0.0..=2.0, "Multiple scattering", "1 is physically correct.");
+            ui.checkbox(&mut a.god_rays, tr("Light shafts and cloud shadows in haze"));
+            int(ui, &mut a.steps, 8..=128, "Atmosphere steps", "");
+        });
+
+        section(ui, "Ground", false, |ui| {
+            let g = &mut s.ground;
+            combo(ui, "Surface", &mut g.kind, GroundKind::ALL, GroundKind::label);
+            ui.horizontal(|ui| {
+                ui.color_edit_button_rgb(&mut s.atmosphere.ground_albedo);
+                ui.label(tr("Albedo")).on_hover_text(tr("Light reflected from the ground illuminates cloud bases."));
+            });
+            if g.kind == GroundKind::Land {
+                num(ui, &mut g.variation, 0.0..=1.0, "Landscape variation", "");
+            } else {
+                num(ui, &mut g.wind, 0.0..=20.0, "Wind over water, m/s", "");
+                num(ui, &mut g.waves, 0.0..=1.2, "Visible waves", "");
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_rgb(&mut g.water_color);
+                    ui.label(tr("Water body color"));
+                });
+            }
+        });
+
+        section(ui, "Camera", true, |ui| {
+            let c = &mut s.camera;
+            combo(ui, "Projection", &mut c.projection, Projection::ALL, Projection::label);
+            num(ui, &mut c.yaw, -180.0..=180.0, "Yaw, °", "You can also drag the preview with the mouse.");
+            num(ui, &mut c.pitch, -90.0..=90.0, "Pitch, °", "");
+            num(ui, &mut c.roll, -180.0..=180.0, "Roll, °", "");
+            if c.projection == Projection::Perspective {
+                num(ui, &mut c.fov, 5.0..=130.0, "Field of view, °", "");
+            }
+            num(ui, &mut c.alt, 2.0..=20000.0, "Camera altitude, m", "");
+            num(ui, &mut c.x, -60000.0..=60000.0, "Position X, m", "");
+            num(ui, &mut c.z, -60000.0..=60000.0, "Position Z, m", "More negative is farther from the cloud.");
+        });
+
+        section(ui, "Frame quality", true, |ui| {
+            let q = &mut s.quality;
+            ui.horizontal_wrapped(|ui| {
+                for &(n, spp, b, v) in QUALITY_PRESETS {
+                    let on = q.spp == spp && q.max_bounces == b && q.voxel_scale == v;
+                    if ui.selectable_label(on, tr(n)).clicked() {
+                        (q.spp, q.max_bounces, q.voxel_scale) = (spp, b, v);
+                        q.diffuse_order = if spp >= 8192 { 0 } else { 24 };
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut q.width).range(16..=16384));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut q.height).range(16..=16384));
+                egui::ComboBox::from_id_salt("res").selected_text(tr("Sizes")).width(110.0).show_ui(ui, |ui| {
+                    for (n, w, h) in [
+                        ("HD 1280×720", 1280, 720),
+                        ("Full HD 1920×1080", 1920, 1080),
+                        ("2K 2560×1440", 2560, 1440),
+                        ("4K 3840×2160", 3840, 2160),
+                        ("8K 7680×4320", 7680, 4320),
+                        ("Square 2048×2048", 2048, 2048),
+                        ("Portrait 1080×1920", 1080, 1920),
+                        ("Panorama 4096×2048", 4096, 2048),
+                    ] {
+                        if ui.selectable_label(false, tr(n)).clicked() {
+                            (q.width, q.height) = (w, h);
+                        }
+                    }
+                });
+            });
+            ui.add(egui::Slider::new(&mut q.spp, 1..=65536).logarithmic(true).text(tr("Samples per pixel")))
+                .on_hover_text(tr("Four times the samples halves the noise."));
+            num(ui, &mut q.noise_threshold, 0.0..=20.0, "Noise threshold, % (0 = off)", "Converged areas stop rendering and time goes to noisy ones. Use 1–2% for a clean frame.");
+            int(ui, &mut q.max_bounces, 1..=5000, "Max scattering events", "Light scatters hundreds of times in thick clouds; too few events darken them.");
+            int(ui, &mut q.exact_orders, 0..=50, "Orders with exact Mie", "Matters for the silver lining and the glow around the Sun.");
+            int(ui, &mut q.diffuse_order, 0..=200, "Diffuse mode from order", "Speeds up convergence with about 1% error. 0 means a full exact calculation.");
+            num(ui, &mut q.voxel_scale, 0.25..=4.0, "Voxel multiplier", "Shape detail of all layers.");
+            num(ui, &mut q.clamp, 0.0..=200.0, "Firefly clamp", "0 turns it off.");
+            num(ui, &mut q.max_distance_km, 5.0..=400.0, "Cloud distance, km", "");
+            num(ui, &mut q.time_limit_min, 0.0..=1440.0, "Time limit, min (0 = none)", "");
+            int(ui, &mut q.threads, 0..=256, "Threads (0 = all but one)", "");
+            int(ui, &mut q.seed, 0..=9999, "Noise seed", "");
+            ui.checkbox(&mut q.transparent, tr("Transparent background (PNG/EXR alpha)"));
+        });
+
+        let before = s.post.clone();
+        section(ui, "Develop (no re-render)", true, |ui| {
+            let p = &mut s.post;
+            ui.checkbox(&mut p.auto_exposure, tr("Auto exposure"));
+            num(ui, &mut p.ev, -6.0..=6.0, "Exposure compensation, EV", "");
+            combo(ui, "Tone curve", &mut p.tonemap, ToneMap::ALL, ToneMap::label);
+            num(ui, &mut p.contrast, 0.5..=2.0, "Contrast", "");
+            num(ui, &mut p.saturation, 0.0..=2.0, "Saturation", "");
+            num(ui, &mut p.temperature, -1.0..=1.0, "Warmth", "");
+            num(ui, &mut p.tint, -1.0..=1.0, "Magenta / green", "");
+            num(ui, &mut p.bloom, 0.0..=0.5, "Lens glow", "");
+            num(ui, &mut p.bloom_radius, 0.2..=10.0, "Glow radius", "");
+            num(ui, &mut p.vignette, 0.0..=1.0, "Vignette", "");
+            num(ui, &mut p.grain, 0.0..=1.0, "Film grain", "");
+            num(ui, &mut p.denoise, 0.0..=2.0, "Denoising", "Applied after rendering. 0 is the raw trace; 0.5–1 suits short renders.");
+        });
+        if before != s.post {
+            self.dirty = true;
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            let run = self.running();
+            if self.final_running() {
+                if ui.button(RichText::new(tr("Stop")).strong()).clicked() {
+                    self.stop();
+                }
+            } else {
+                let b = egui::Button::new(RichText::new(tr("Render")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(30, 100, 180));
+                if ui.add(b).on_hover_text(tr("Render the frame at full quality")).clicked() {
+                    self.start(false, ctx);
+                }
+                ui.checkbox(&mut self.live, tr("Preview on changes"));
+                if !self.live && ui.button(tr("Preview")).clicked() {
+                    self.start(true, ctx);
+                }
+            }
+            let ready = self.job.as_ref().is_some_and(|j| !j.preview && j.prog.pass.load(Relaxed) > 0);
+            if ready && !run {
+                ui.separator();
+                ui.add(egui::DragValue::new(&mut self.more).range(1..=65536));
+                if ui.button(tr("Add samples")).clicked() {
+                    self.extend(self.more, ctx);
+                }
+            }
+            if self.job.as_ref().is_some_and(|j| j.prog.pass.load(Relaxed) > 0) {
+                ui.separator();
+                if ui.button(tr("Save image…")).clicked() {
+                    let mut d = rfd::FileDialog::new().set_file_name("cloud.png");
+                    for (e, n) in post::FORMATS {
+                        d = d.add_filter(tr(n), &[*e]);
+                    }
+                    if let Some(p) = d.save_file() {
+                        self.save_to(vec![p], ctx);
+                    }
+                }
+            }
+            ui.checkbox(&mut self.autosave, tr("Autosave")).on_hover_text(tr("Finished frames are written as PNG and EXR to the renders folder next to the program."));
+            ui.separator();
+            ui.checkbox(&mut self.fit, tr("Fit"));
+            if !self.fit {
+                ui.add(egui::Slider::new(&mut self.zoom, 0.1..=8.0).logarithmic(true).text(tr("Zoom")));
+            }
+        });
+    }
+
+    fn status(&mut self, ui: &mut Ui) {
+        if let Some(j) = &mut self.job {
+            if j.done.load(Relaxed) && j.took.is_none() {
+                j.took = Some(j.start.elapsed());
+                self.dirty = true;
+                if !j.preview {
+                    // Edits made during a render must not erase the finished frame.
+                    self.previewed = Some(self.s.clone());
+                }
+                if let Some(e) = j.failed.lock().unwrap().clone() {
+                    self.msg = (trf("Render error: {}", &[&e]), true);
+                }
+            }
+            let (pass, target) = (j.prog.pass.load(Relaxed), j.prog.target.load(Relaxed).max(1));
+            let kind = if j.preview { tr("Preview") } else { tr("Render") };
+            if let Some(t) = j.took {
+                let mem = j.scene.lock().unwrap().as_ref().map_or(0.0, |s| s.vols.iter().map(|v| v.memory_mb()).sum::<f32>());
+                ui.label(trf("{}: {} samples, {}, voxels {} MB", &[&kind, &pass, &hms(t.as_secs_f32()), &mem.round()]));
+            } else if j.prog.baking.load(Relaxed) {
+                let f = j.prog.bake.load(Relaxed) as f32 / 1000.0;
+                ui.add(egui::ProgressBar::new(f).text(trf("{}: building clouds {}%", &[&kind, &(f * 100.0).round()])));
+            } else {
+                let rows = j.prog.rows.load(Relaxed) as f32 / j.film.h as f32;
+                let f = ((pass as f32 + rows.min(1.0)) / target as f32).min(1.0);
+                let done = f * target as f32 - j.first_pass as f32;
+                let el = j.start.elapsed().as_secs_f32();
+                let left = if done > 0.05 { hms(el / done * (target as f32 * (1.0 - f))) } else { "…".into() };
+                let act = j.prog.active.load(Relaxed) / 10;
+                ui.add(egui::ProgressBar::new(f).text(trf(
+                    "{}: {} / {} samples, elapsed {}, up to {} left, {}% of the frame active",
+                    &[&kind, &pass, &target, &hms(el), &left, &act],
+                )));
+            }
+        }
+        if !self.msg.0.is_empty() {
+            let c = if self.msg.1 { Color32::from_rgb(240, 110, 90) } else { ui.visuals().text_color() };
+            ui.colored_label(c, &self.msg.0);
+        }
+    }
+}
+
+fn hms(s: f32) -> String {
+    let s = s.max(0.0) as u64;
+    match s {
+        0..=59 => trf("{} s", &[&s]),
+        60..=3599 => trf("{} min {} s", &[&(s / 60), &(s % 60)]),
+        _ => trf("{} h {} min", &[&(s / 3600), &(s % 3600 / 60)]),
+    }
+}
+
+fn section(ui: &mut Ui, t: &'static str, open: bool, f: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(RichText::new(tr(t)).size(15.0).strong()).id_salt(t).default_open(open).show(ui, f);
+}
+fn num(ui: &mut Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, t: &'static str, tip: &'static str) {
+    let w = ui.add(egui::Slider::new(v, r).text(tr(t)).max_decimals(3));
+    if !tip.is_empty() {
+        w.on_hover_text(tr(tip));
+    }
+}
+fn log(ui: &mut Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, t: &'static str, tip: &'static str) {
+    let w = ui.add(egui::Slider::new(v, r).logarithmic(true).smallest_positive(1e-5).text(tr(t)).max_decimals(5));
+    if !tip.is_empty() {
+        w.on_hover_text(tr(tip));
+    }
+}
+fn int(ui: &mut Ui, v: &mut u32, r: std::ops::RangeInclusive<u32>, t: &'static str, tip: &'static str) {
+    let w = ui.add(egui::Slider::new(v, r).text(tr(t)));
+    if !tip.is_empty() {
+        w.on_hover_text(tr(tip));
+    }
+}
+fn combo<T: Copy + PartialEq>(ui: &mut Ui, t: &'static str, v: &mut T, all: &[T], name: fn(T) -> &'static str) {
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(t).width(200.0).selected_text(tr(name(*v))).show_ui(ui, |ui| {
+            for x in all {
+                ui.selectable_value(v, *x, tr(name(*x)));
+            }
+        });
+        ui.label(tr(t));
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(m) = self.saved.lock().unwrap().take() {
+            self.msg = m;
+        }
+        while let Ok(d) = self.rx.try_recv() {
+            self.busy = false;
+            // Do not show the result of a cancelled render over the new one.
+            if self.job.as_ref().is_some_and(|j| j.id == d.job) {
+                let mut d = d;
+                let img = std::mem::take(&mut d.img);
+                self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
+                self.shown = Some(d);
+            }
+        }
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui, ctx);
+            ui.add_space(4.0);
+        });
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.add_space(3.0);
+            self.status(ui);
+            ui.add_space(3.0);
+        });
+        egui::SidePanel::left("settings").default_width(430.0).width_range(340.0..=640.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_ui(ui));
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_gray(18))).show(ctx, |ui| {
+            let Some(t) = &self.tex else {
+                ui.centered_and_justified(|ui| ui.label(tr("Building the preview…")));
+                return;
+            };
+            let size = t.size_vec2();
+            let preview = self.shown.as_ref().is_some_and(|d| d.preview);
+            let resp = if self.fit || preview {
+                let k = (ui.available_size() / size).min_elem();
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::Image::new((t.id(), size * k)).fit_to_exact_size(size * k).sense(egui::Sense::drag()))
+                })
+                .inner
+            } else {
+                let k = self.zoom / ctx.pixels_per_point();
+                egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| ui.image((t.id(), size * k))).inner
+            };
+            if preview && resp.dragged() && !self.final_running() {
+                let k = self.s.camera.fov / resp.rect.width().max(1.0);
+                let c = &mut self.s.camera;
+                let d = resp.drag_delta() * k;
+                c.yaw = (c.yaw - d.x + 180.0).rem_euclid(360.0) - 180.0;
+                c.pitch = (c.pitch + d.y).clamp(-90.0, 90.0);
+            }
+        });
+
+        // Live preview: restarts after a short pause in changes. Developing does not affect it.
+        let mut cmp = self.s.clone();
+        if let Some(p) = &self.previewed {
+            cmp.post = p.post.clone();
+            for (a, b) in [(&mut cmp.quality, &p.quality)] {
+                // Parameters that do not change how the preview looks.
+                (a.spp, a.noise_threshold, a.time_limit_min, a.threads, a.voxel_scale, a.seed) =
+                    (b.spp, b.noise_threshold, b.time_limit_min, b.threads, b.voxel_scale, b.seed);
+            }
+        }
+        let stale = self.previewed.as_ref() != Some(&cmp);
+        if self.live && !self.final_running() && stale {
+            let quiet = self.changed_at.elapsed() > Duration::from_millis(250);
+            if self.previewed.is_none() || quiet {
+                self.start(true, ctx);
+                self.changed_at = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+
+        let every = self.shown.as_ref().map_or(0.3, |d| (d.took.as_secs_f32() * 8.0).clamp(0.3, 20.0));
+        if self.dirty || (self.running() && self.last_dev.elapsed().as_secs_f32() > every) {
+            self.develop(ctx);
+        }
+        if self.running() || self.busy || self.dirty {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+
+        // Autosave of a finished or stopped frame.
+        let fin = self.job.as_ref().filter(|j| {
+            !j.preview && j.done.load(Relaxed) && j.prog.pass.load(Relaxed) > 0 && j.id != self.saved_job
+        });
+        if let Some(id) = fin.map(|j| j.id) {
+            self.saved_job = id;
+            if self.autosave {
+                let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
+                let _ = std::fs::create_dir_all(&dir);
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                self.save_to(vec![dir.join(format!("cloud_{t}.exr")), dir.join(format!("cloud_{t}.png"))], ctx);
+            }
+        }
+    }
+}
+
+/// The default font has no CJK glyphs. Each language puts its own variant first,
+/// because the same code points are drawn differently in Chinese and Japanese.
+fn set_fonts(ctx: &egui::Context) {
+    const SC: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-subset.otf");
+    const JP: &[u8] = include_bytes!("../../assets/fonts/NotoSansJP-subset.otf");
+    const KR: &[u8] = include_bytes!("../../assets/fonts/NotoSansKR-subset.otf");
+    let mut order = [("sc", SC), ("jp", JP), ("kr", KR)];
+    match i18n::LANGS[i18n::current()].code {
+        "ja" => order.swap(0, 1),
+        "ko" => order.swap(0, 2),
+        _ => {}
+    }
+    let mut f = egui::FontDefinitions::default();
+    for (name, data) in order {
+        f.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(data)));
+        for list in f.families.values_mut() {
+            list.push(name.into());
+        }
+    }
+    ctx.set_fonts(f);
+}
+
+fn main() -> eframe::Result {
+    i18n::load();
+    let o = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Cloud Render",
+        o,
+        Box::new(|cc| {
+            set_fonts(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            cc.egui_ctx.style_mut(|s| s.spacing.slider_width = 150.0);
+            Ok(Box::new(App::new()))
+        }),
+    )
+}

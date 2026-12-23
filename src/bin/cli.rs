@@ -1,0 +1,129 @@
+//! Command-line version: rendering without a window (servers, batch jobs).
+use cloud_render::{post, render::*, settings::*};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "\
+CloudRenderCli - renders one frame of clouds
+
+  CloudRenderCli [options]
+
+  --preset NAME       ready-made scene (see --list)
+  --settings FILE     JSON settings (saved from the program window)
+  --out FILE          result: .png .jpg .tiff .exr .hdr (default cloud.png)
+  --size WxH          resolution, for example 3840x2160
+  --spp N             samples per pixel
+  --voxels K          voxel detail multiplier
+  --noise P           noise threshold, % (adaptive sampling)
+  --denoise S         denoising strength, 0-2
+  --threads N         number of threads (0 = all)
+  --set path=value    any setting: --set sun.elevation=12 --set layers.0.lwc=0.8
+  --dump FILE         write the resulting settings to JSON and exit
+  --list              list the scenes
+";
+
+fn set(v: &mut serde_json::Value, kv: &str) -> Result<(), String> {
+    let (path, val) = kv.split_once('=').ok_or("--set expects path=value")?;
+    let ptr = format!("/{}", path.replace('.', "/"));
+    let slot = v.pointer_mut(&ptr).ok_or(format!("no such setting: {path}"))?;
+    *slot = serde_json::from_str(val).unwrap_or_else(|_| val.into());
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let mut a = std::env::args().skip(1);
+    let mut s = Settings::default();
+    let mut out = "cloud.png".to_string();
+    let (mut sets, mut dump) = (vec![], None);
+    while let Some(k) = a.next() {
+        if k == "--help" || k == "-h" {
+            print!("{HELP}");
+            return Ok(());
+        }
+        if k == "--list" {
+            for (n, t, _) in presets() {
+                println!("{n:12} {t}");
+            }
+            return Ok(());
+        }
+        let v = a.next().ok_or(format!("option {k} needs a value"))?;
+        let bad = |_| format!("invalid value for {k}: {v}");
+        match k.as_str() {
+            "--preset" => {
+                s = presets().into_iter().find(|p| p.0 == v).ok_or(format!("no such scene: {v} (see --list)"))?.2
+            }
+            "--settings" => {
+                let t = std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?;
+                s = serde_json::from_str(&t).map_err(|e| format!("{v}: {e}"))?;
+            }
+            "--out" => out = v,
+            "--size" => {
+                let (w, h) = v.split_once(['x', 'X']).ok_or("--size expects WxH")?;
+                sets.push(format!("quality.width={w}"));
+                sets.push(format!("quality.height={h}"));
+            }
+            "--spp" => sets.push(format!("quality.spp={}", v.parse::<u32>().map_err(|e| bad(e.to_string()))?)),
+            "--voxels" => sets.push(format!("quality.voxel_scale={v}")),
+            "--noise" => sets.push(format!("quality.noise_threshold={v}")),
+            "--denoise" => sets.push(format!("post.denoise={v}")),
+            "--threads" => sets.push(format!("quality.threads={v}")),
+            "--set" => sets.push(v),
+            "--dump" => dump = Some(v),
+            _ => return Err(format!("unknown option {k}\n\n{HELP}")),
+        }
+    }
+    let mut j = serde_json::to_value(&s).unwrap();
+    for kv in &sets {
+        set(&mut j, kv)?;
+    }
+    let s: Settings = serde_json::from_value(j).map_err(|e| e.to_string())?;
+    if let Some(f) = dump {
+        return std::fs::write(&f, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string());
+    }
+    let q = &s.quality;
+    if q.width == 0 || q.height == 0 || q.width > 32768 || q.height > 32768 {
+        return Err("width and height must be from 1 to 32768".into());
+    }
+    rayon::ThreadPoolBuilder::new().num_threads(q.threads as usize).build_global().map_err(|e| e.to_string())?;
+    let p = Progress::default();
+    let t0 = Instant::now();
+    eprintln!("Building clouds...");
+    let sc = Scene::build(&s, &mut Cache::default(), &p).ok_or("cancelled")?;
+    eprintln!(
+        "Built in {:.1} s, memory {:.0} MB",
+        t0.elapsed().as_secs_f32(),
+        sc.vols.iter().map(|v| v.memory_mb()).sum::<f32>()
+    );
+    let film = Film::new(q.width as usize, q.height as usize);
+    let t1 = Instant::now();
+    std::thread::scope(|sp| {
+        sp.spawn(|| render(&sc, &film, &p, q.spp.max(1)));
+        while !p.finished.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            let f = p.pass.load(Ordering::Relaxed) as f32
+                + p.rows.load(Ordering::Relaxed) as f32 / q.height as f32;
+            let f = (f / q.spp.max(1) as f32).min(1.0);
+            let el = t1.elapsed().as_secs_f32();
+            eprint!(
+                "\r{:5.1}%  elapsed {:.0} s, left ~{:.0} s, active tiles {}%   ",
+                f * 100.0,
+                el,
+                el / f.max(1e-4) * (1.0 - f),
+                p.active.load(Ordering::Relaxed) / 10
+            );
+        }
+    });
+    eprintln!("\nRender: {:.1} s", t1.elapsed().as_secs_f32());
+    let h = post::denoise(&film.snapshot(), s.post.denoise);
+    post::save(&h, &s.post, q.transparent, Path::new(&out))?;
+    println!("Saved: {out}");
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
