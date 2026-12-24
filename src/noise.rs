@@ -45,37 +45,49 @@ pub fn perlin(p: Vec3, per: (i32, i32), seed: u32) -> f32 {
     l(l(x0, x1, u.y), l(x2, x3, u.y), u.z)
 }
 
+/// The 27 cells around a point, the closest first: a near point found early saves looking into the far cells.
+const AROUND: [IVec3; 27] = {
+    let mut v = [IVec3::ZERO; 27];
+    let (mut n, mut ring) = (0, 0);
+    while ring <= 3 {
+        let mut i = 0;
+        while i < 27 {
+            let (x, y, z) = (i % 3 - 1, i / 9 - 1, i / 3 % 3 - 1);
+            if x * x + y * y + z * z == ring {
+                v[n] = IVec3::new(x, y, z);
+                n += 1;
+            }
+            i += 1;
+        }
+        ring += 1;
+    }
+    v
+};
+
 /// Squared distance to the nearest Worley point (in cells). `flat` selects the 2D variant.
 pub fn worley(p: Vec3, per: (i32, i32), seed: u32, flat: bool) -> f32 {
     let f = p.floor();
     let i = f.as_ivec3();
     let d = p - f;
     let mut best = 9.0f32;
-    let ys = if flat { 0..=0 } else { -1..=1 };
-    for y in ys {
-        for z in -1..=1 {
-            for x in -1..=1 {
-                let o = IVec3::new(x, y, z);
-                // Skip cells that are certainly farther than the point already found.
-                let of = o.as_vec3();
-                let near = (of - d).max(d - of - Vec3::ONE).max(Vec3::ZERO);
-                if !flat && near.length_squared() >= best {
-                    continue;
-                }
-                let h = hash(wrap(i + o, per), seed);
-                let mut q = of
-                    + Vec3::new(
-                        (h & 1023) as f32 / 1023.0,
-                        ((h >> 10) & 1023) as f32 / 1023.0,
-                        ((h >> 20) & 1023) as f32 / 1023.0,
-                    )
-                    - d;
-                if flat {
-                    q.y = 0.0;
-                }
-                best = best.min(q.length_squared());
-            }
+    for o in &AROUND {
+        if flat && o.y != 0 {
+            continue;
         }
+        // Skip cells that are certainly farther than the point already found.
+        let of = o.as_vec3();
+        let near = (of - d).max(d - of - Vec3::ONE).max(Vec3::ZERO);
+        if !flat && near.length_squared() >= best {
+            continue;
+        }
+        let h = hash(wrap(i + *o, per), seed);
+        let mut q = of
+            + Vec3::new((h & 1023) as f32 / 1023.0, ((h >> 10) & 1023) as f32 / 1023.0, ((h >> 20) & 1023) as f32 / 1023.0)
+            - d;
+        if flat {
+            q.y = 0.0;
+        }
+        best = best.min(q.length_squared());
     }
     best
 }
@@ -192,5 +204,22 @@ mod tests {
         assert_eq!([smoothstep(1.0, 3.0, 0.0), smoothstep(1.0, 3.0, 2.0), smoothstep(1.0, 3.0, 9.0)], [0.0, 0.5, 1.0]);
         assert_eq!(smoothstep(1.0, 0.0, 0.25), 1.0 - smoothstep(0.0, 1.0, 0.25));
         assert_eq!(lerp(2.0, 6.0, 0.25), 3.0);
+    }
+
+    /// The order of cells and the skipping must not change the nearest distance.
+    #[test]
+    fn nearest_point_matches_a_full_search() {
+        for p in points(3000) {
+            let p = p * 0.05;
+            let (i, d) = (p.floor().as_ivec3(), p - p.floor());
+            let mut best = 9.0f32;
+            for k in 0..27 {
+                let o = IVec3::new(k % 3 - 1, k / 9 - 1, k / 3 % 3 - 1);
+                let h = hash(wrap(i + o, (7, 9)), 3);
+                let q = Vec3::new((h & 1023) as f32, ((h >> 10) & 1023) as f32, ((h >> 20) & 1023) as f32) / 1023.0;
+                best = best.min((o.as_vec3() + q - d).length_squared());
+            }
+            assert!((worley(p, (7, 9), 3, false) - best).abs() < 1e-6);
+        }
     }
 }

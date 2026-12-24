@@ -92,7 +92,7 @@ Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/
     rustup target add x86_64-pc-windows-gnu
     cargo zigbuild --release --target x86_64-pc-windows-gnu
 
-Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.3.0` publishes a release
+Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.3.1` publishes a release
 with the Windows build.
 
 ## Fonts

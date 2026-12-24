@@ -39,7 +39,7 @@ struct Params {
     vols: array<Vol>,
 }
 struct Job {
-    // first pass, first sample within that pass, number of samples
+    // first pass, first sample within that pass, number of samples, value of `taken` for the first one
     ranges: array<vec4<u32>, 4>,
     total: u32, events: u32, seed: u32, run: u32,
     w: u32, h: u32, per_pass: u32, tiles_x: u32,
@@ -604,14 +604,12 @@ fn camera_ray(x: f32, y: f32) -> vec4<f32> {
 // Takes the next sample and traces it up to the first collision. false: nothing left to take.
 fn start() -> bool {
     if atomicLoad(&ctl.taken) >= job.total { return false; }
-    var c = atomicAdd(&ctl.taken, 1u);
-    if c >= job.total { return false; }
+    // The counter goes on through the following dispatches, so a failed attempt must not move it.
+    let c = atomicAdd(&ctl.taken, 1u);
+    if c >= job.total { atomicSub(&ctl.taken, 1u); return false; }
     var r = 0u;
-    while r < 3u && c >= job.ranges[r].z {
-        c -= job.ranges[r].z;
-        r++;
-    }
-    let at = job.ranges[r].y + c;
+    while r < 3u && c - job.ranges[r].w >= job.ranges[r].z { r++; }
+    let at = job.ranges[r].y + (c - job.ranges[r].w);
     let pass_no = job.ranges[r].x + at / job.per_pass;
     let i = at % job.per_pass;
     let sg = segs[i >> 4u];

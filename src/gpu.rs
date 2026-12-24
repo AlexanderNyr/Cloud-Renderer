@@ -11,6 +11,33 @@ use std::time::Instant;
 
 /// Target duration of one dispatch, s: short enough to keep the desktop responsive.
 const DISPATCH: f32 = 0.03;
+/// Dispatches queued on the GPU at once. When all cores are busy with the CPU half of the work, the system may
+/// wake our thread tens of milliseconds late; the card must have something to do meanwhile.
+const DEPTH: usize = 3;
+
+/// The thread that feeds the GPU mostly sleeps, but when it wakes it must not queue behind the CPU workers.
+fn raise_priority() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        const HIGHEST: i32 = 2;
+        // SAFETY: the pseudo handle of the current thread is always valid; a failure changes nothing.
+        unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) };
+    }
+}
+
+/// Size of the next dispatch, (events per slot, slots in use), from one that ran `events` on `used` slots
+/// for `time` seconds. Slots in use never become fewer: they may hold unfinished paths.
+fn pace(events: u32, used: u32, slots: u32, time: f32, may_grow: bool) -> (u32, u32) {
+    let k = (DISPATCH / time.max(1e-5)).clamp(0.5, if may_grow { 2.0 } else { 1.0 });
+    let events = ((events as f32 * k).round() as u32).clamp(1, 256);
+    // Unused slots are zeros, that is, free.
+    if events >= 32 && used < slots { (events / 2, (used * 2).min(slots)) } else { (events, used) }
+}
 
 pub struct Gpu {
     pub name: String,
@@ -98,6 +125,7 @@ fn open(want: &str) -> Result<Gpu, String> {
     let (device, queue) = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
         label: Some("cloud"),
         required_limits: a.limits(),
+        required_features: a.features() & wgpu::Features::TIMESTAMP_QUERY,
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
@@ -292,6 +320,18 @@ impl Gpu {
     }
 }
 
+/// Results of a dispatch on their way back.
+struct Pending {
+    index: Option<wgpu::SubmissionIndex>,
+    /// Which of the `DEPTH` buffers it writes to.
+    at: usize,
+    mapped: Arc<Mutex<Option<bool>>>,
+    events: u32,
+    used: u32,
+    total: u32,
+    sent: Instant,
+}
+
 /// One render on the GPU.
 pub struct Session {
     pub gpu: Arc<Gpu>,
@@ -299,7 +339,11 @@ pub struct Session {
     segs: wgpu::Buffer,
     film: wgpu::Buffer,
     ctl: wgpu::Buffer,
-    ctl_read: wgpu::Buffer,
+    ctl_read: Vec<wgpu::Buffer>,
+    /// Start and end of every dispatch by the clock of the GPU, if it has one.
+    clock: Option<(wgpu::QuerySet, wgpu::Buffer)>,
+    pending: VecDeque<Pending>,
+    next: usize,
     film_read: wgpu::Buffer,
     bind: wgpu::BindGroup,
     slots: u32,
@@ -307,8 +351,13 @@ pub struct Session {
     /// when the last paths are finished, short.
     used: u32,
     info: Job,
-    /// Ranges of samples (first pass, first sample in it, count) not yet started.
-    ranges: VecDeque<[u32; 3]>,
+    /// Samples given to the GPU: first pass, first sample in it, count, number of the first one in this round.
+    ranges: VecDeque<[u32; 4]>,
+    /// Samples given and known to be started in this round.
+    given: u32,
+    taken: u32,
+    #[cfg(test)]
+    lag: std::time::Duration,
     /// Samples started per dispatch, recent maximum.
     rate: u32,
     alive: u32,
@@ -420,7 +469,19 @@ impl Session {
         let state = gpu.buffer("paths", slots as u64 * SLOT, U::STORAGE)?;
         let film_buf = gpu.buffer("film", film_size, U::STORAGE | U::COPY_SRC)?;
         let ctl = gpu.buffer("counters", 16, U::STORAGE | U::COPY_SRC | U::COPY_DST)?;
-        let ctl_read = gpu.buffer("counters back", 16, U::MAP_READ | U::COPY_DST)?;
+        let ctl_read = (0..DEPTH)
+            .map(|_| gpu.buffer("counters back", 32, U::MAP_READ | U::COPY_DST))
+            .collect::<Result<Vec<_>, _>>()?;
+        let clock = if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            let set = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2 * DEPTH as u32,
+            });
+            Some((set, gpu.buffer("clock", 256 * DEPTH as u64, U::QUERY_RESOLVE | U::COPY_SRC)?))
+        } else {
+            None
+        };
         let film_read = gpu.buffer("film back", film_size.min(64 << 20), U::MAP_READ | U::COPY_DST)?;
         let all = [&params, &heap, &vox, &job, &segs, &state, &film_buf, &ctl];
         let entries: Vec<_> = all
@@ -446,9 +507,15 @@ impl Session {
             tiles_x: tiles_x as u32,
         };
         Ok(Session {
-            job, segs, film: film_buf, ctl, ctl_read, film_read, bind, slots, info,
+            job, segs, film: film_buf, ctl, ctl_read, clock, film_read, bind, slots, info,
             used: slots.min(1 << 14),
+            pending: VecDeque::new(),
+            next: 0,
             ranges: VecDeque::new(),
+            given: 0,
+            taken: 0,
+            #[cfg(test)]
+            lag: Default::default(),
             rate: slots.min(1 << 14),
             alive: 0,
             read_at: Instant::now(),
@@ -467,81 +534,160 @@ impl Session {
         stop: &dyn Fn() -> bool,
         done: &dyn Fn(u32),
     ) -> Result<(), String> {
+        raise_priority();
         self.gpu.queue.write_buffer(&self.segs, 0, bytemuck::cast_slice(segs));
         self.info.per_pass = (segs.len() * SEG) as u32;
-        self.ranges.clear();
+        self.restart();
         while !stop() {
-            // Keep two dispatches' worth of samples ready, so that free slots never wait.
-            let mut have: u32 = self.ranges.iter().map(|r| r[2]).sum();
-            let want = self.rate.saturating_mul(2).clamp(256, 1 << 28);
-            while have < want && self.ranges.len() < 4 {
-                let Some((pass, at, n)) = take(((want - have) as u64).div_ceil(SEG as u64)) else { break };
-                self.ranges.push_back([pass, at * SEG as u32, n * SEG as u32]);
-                have += n * SEG as u32;
+            // The counters are 32-bit, a long render is not.
+            if self.given > 1 << 30 {
+                self.collect_all(done)?;
+                self.rebase();
             }
-            if have == 0 {
+            // Enough samples for everything in the queue and more, so that free slots never wait.
+            let want = self.rate.saturating_mul(2 + DEPTH as u32).clamp(256, 1 << 28);
+            while self.given - self.taken < want && self.ranges.len() < 4 {
+                let need = want - (self.given - self.taken);
+                let Some((pass, at, n)) = take((need as u64).div_ceil(SEG as u64)) else { break };
+                self.ranges.push_back([pass, at * SEG as u32, n * SEG as u32, self.given]);
+                self.given += n * SEG as u32;
+            }
+            if self.given == self.taken {
                 break;
             }
-            let n = self.dispatch(have)?;
-            done(n);
+            self.submit();
+            if self.pending.len() >= DEPTH {
+                done(self.collect(false)?);
+            }
             if self.read_at.elapsed().as_secs_f32() > (self.read_cost * 25.0).max(0.4) {
                 self.read_film(film)?;
             }
         }
-        Ok(())
+        self.collect_all(done)
     }
 
     /// Finishes the paths in flight. Dropping them would bias the image towards short paths.
     pub fn drain(&mut self, abort: &dyn Fn() -> bool) -> Result<(), String> {
-        self.ranges.clear();
+        self.restart();
         while self.alive > 0 && !abort() {
-            self.dispatch(0)?;
+            self.submit();
+            if self.pending.len() >= DEPTH {
+                self.collect(true)?;
+            }
         }
-        Ok(())
+        self.collect_all(&|_| {})
     }
 
-    /// Advances all paths by a few events; returns the number of samples started.
-    fn dispatch(&mut self, total: u32) -> Result<u32, String> {
+    /// Forgets the samples that were given but not started. Nothing may be pending.
+    fn restart(&mut self) {
+        self.ranges.clear();
+        (self.given, self.taken) = (0, 0);
+        self.gpu.queue.write_buffer(&self.ctl, 0, &[0; 4]);
+    }
+
+    /// Counts the samples from zero again, keeping those not started yet. Nothing may be pending.
+    fn rebase(&mut self) {
+        for r in &mut self.ranges {
+            let gone = self.taken.saturating_sub(r[3]);
+            *r = [r[0] + (r[1] + gone) / self.info.per_pass, (r[1] + gone) % self.info.per_pass, r[2] - gone, r[3] + gone - self.taken];
+        }
+        self.given -= self.taken;
+        self.taken = 0;
+        self.gpu.queue.write_buffer(&self.ctl, 0, &[0; 4]);
+    }
+
+    /// Sends a dispatch that advances all paths by a few events. Does not wait.
+    fn submit(&mut self) {
         let g = &self.gpu;
-        self.info.total = total;
+        self.info.total = self.given;
+        self.info.ranges = [[0; 4]; 4];
         for (a, b) in self.info.ranges.iter_mut().zip(&self.ranges) {
-            *a = [b[0], b[1], b[2], 0];
+            *a = *b;
         }
         g.queue.write_buffer(&self.job, 0, bytemuck::bytes_of(&self.info));
-        g.queue.write_buffer(&self.ctl, 0, &[0; 16]);
-        let t = Instant::now();
+        // Only the number of living paths starts from zero every time.
+        g.queue.write_buffer(&self.ctl, 4, &[0; 4]);
+        let at = self.next;
+        self.next = (at + 1) % DEPTH;
+        let q = 2 * at as u32;
         let mut e = g.device.create_command_encoder(&Default::default());
         {
-            let mut c = e.begin_compute_pass(&Default::default());
+            let mut c = e.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: self.clock.as_ref().map(|c| wgpu::ComputePassTimestampWrites {
+                    query_set: &c.0,
+                    beginning_of_pass_write_index: Some(q),
+                    end_of_pass_write_index: Some(q + 1),
+                }),
+            });
             c.set_pipeline(&g.pipeline);
             c.set_bind_group(0, &self.bind, &[]);
             c.dispatch_workgroups(self.used / 64, 1, 1);
         }
-        e.copy_buffer_to_buffer(&self.ctl, 0, &self.ctl_read, 0, 16);
-        g.queue.submit([e.finish()]);
-        let c: [u32; 4] = g.read(&self.ctl_read, 16, |b| bytemuck::pod_read_unaligned(b))?;
-        let k = (DISPATCH / t.elapsed().as_secs_f32().max(1e-5)).clamp(0.5, 2.0);
-        self.info.events = ((self.info.events as f32 * k).round() as u32).clamp(1, 256);
-        // Unused slots are zeros, that is, free.
-        if self.info.events >= 32 && self.used < self.slots {
-            self.used = (self.used * 2).min(self.slots);
-            self.info.events /= 2;
+        let back = &self.ctl_read[at];
+        e.copy_buffer_to_buffer(&self.ctl, 0, back, 0, 16);
+        if let Some((set, b)) = &self.clock {
+            e.resolve_query_set(set, q..q + 2, b, 256 * at as u64);
+            e.copy_buffer_to_buffer(b, 256 * at as u64, back, 16, 16);
         }
-        let taken = c[0].min(total);
+        let index = g.queue.submit([e.finish()]);
+        let mapped = Arc::new(Mutex::new(None));
+        let m = mapped.clone();
+        back.slice(..).map_async(wgpu::MapMode::Read, move |r| *m.lock().unwrap() = Some(r.is_ok()));
+        self.pending.push_back(Pending {
+            index, at, mapped,
+            events: self.info.events,
+            used: self.used,
+            total: self.given,
+            sent: Instant::now(),
+        });
+    }
+
+    /// Waits for the oldest dispatch; returns the number of samples started.
+    fn collect(&mut self, draining: bool) -> Result<u32, String> {
+        let Some(p) = self.pending.pop_front() else { return Ok(0) };
+        let g = &self.gpu;
+        g.device
+            .poll(wgpu::PollType::Wait { submission_index: p.index, timeout: None })
+            .map_err(|e| e.to_string())?;
+        g.check()?;
+        #[cfg(test)]
+        std::thread::sleep(self.lag);
+        if *p.mapped.lock().unwrap() != Some(true) {
+            return Err("the GPU stopped responding".into());
+        }
+        let b = &self.ctl_read[p.at];
+        let bytes: [u8; 32] = b.slice(..).get_mapped_range().map_err(|e| e.to_string())?[..].try_into().unwrap();
+        b.unmap();
+        let c: [u32; 4] = bytemuck::pod_read_unaligned(&bytes[..16]);
+        let t: [u64; 2] = bytemuck::pod_read_unaligned(&bytes[16..]);
+        // Our own clock also counts the wait for other dispatches and for a free core: taking that for the time
+        // of the GPU would make the dispatches smaller and smaller.
+        let time = if self.clock.is_some() && t[1] > t[0] {
+            (t[1] - t[0]) as f32 * g.queue.get_timestamp_period() * 1e-9
+        } else {
+            p.sent.elapsed().as_secs_f32() / (self.pending.len() + 1) as f32
+        };
+        let taken = c[0].min(p.total) - self.taken;
+        self.taken += taken;
         self.alive = c[1];
+        // Without new samples most slots stand idle, and the time says nothing about a full load.
+        let full = draining || self.taken < p.total;
+        let (events, used) = pace(p.events, p.used, self.slots, time, full);
+        self.info.events = events;
+        self.used = self.used.max(used);
         self.rate = taken.max((self.rate as f32 * 0.7) as u32);
-        let mut n = taken;
-        while let Some(r) = self.ranges.front_mut() {
-            if n < r[2] {
-                r[0] += (r[1] + n) / self.info.per_pass;
-                r[1] = (r[1] + n) % self.info.per_pass;
-                r[2] -= n;
-                break;
-            }
-            n -= r[2];
+        while self.ranges.front().is_some_and(|r| r[3] + r[2] <= self.taken) {
             self.ranges.pop_front();
         }
         Ok(taken)
+    }
+
+    fn collect_all(&mut self, done: &dyn Fn(u32)) -> Result<(), String> {
+        while !self.pending.is_empty() {
+            done(self.collect(false)?);
+        }
+        Ok(())
     }
 
     /// Copies the accumulated samples to the film.
@@ -614,5 +760,99 @@ mod tests {
     fn unknown_card_is_an_error() {
         let e = open("no such card").err().unwrap();
         assert!(e.contains("no such card"), "{e}");
+    }
+
+    /// A model of a card: whatever its speed, the size settles at the target time and stays there.
+    #[test]
+    fn dispatches_settle_at_the_target_time() {
+        // Events per second: an old card, a modern one, and one that cannot be loaded fully.
+        for speed in [3e5, 3e6, 3e8, 2e9, 1e13f32] {
+            let slots = 1 << 18;
+            let (mut e, mut u) = (2, 1 << 14);
+            let mut time = 0.0;
+            for i in 0..60 {
+                time = e as f32 * u as f32 / speed;
+                // Long dispatches make the driver reset the card.
+                assert!(i < 3 || time < 0.08, "{speed}: {time} s");
+                let old = u;
+                (e, u) = pace(e, u, slots, time, true);
+                assert!(u >= old && u <= slots && (1..=256).contains(&e));
+            }
+            assert!(speed > 2e9 || e == 1 || (0.015..0.06).contains(&time), "{speed}: {time} s");
+            assert!(speed > 1e7 || u == 1 << 14, "a slow card does not need more slots");
+        }
+        // Idle slots are not a reason to grow, an overload is always a reason to shrink.
+        assert_eq!(pace(8, 1 << 14, 1 << 18, 0.001, false), (8, 1 << 14));
+        assert_eq!(pace(8, 1 << 14, 1 << 18, 0.1, false), (4, 1 << 14));
+    }
+
+    fn card() -> Option<Arc<Gpu>> {
+        std::env::set_var("CLOUD_RENDER_SOFTWARE_GPU", "1");
+        if names().is_empty() {
+            assert!(std::env::var_os("CLOUD_RENDER_REQUIRE_GPU").is_none(), "no Vulkan device");
+            eprintln!("skipped: no Vulkan device");
+            return None;
+        }
+        Some(Arc::new(open("").unwrap()))
+    }
+    fn scene() -> Scene {
+        let mut s = crate::settings::Settings::default();
+        (s.quality.width, s.quality.height, s.quality.voxel_scale) = (40, 24, 0.12);
+        Scene::build(&s, &mut Default::default(), &Default::default()).unwrap()
+    }
+
+    /// Our thread wakes up late, as happens when the CPU renders too. The card must keep working.
+    #[test]
+    fn late_wakeups_do_not_starve_the_card() {
+        let Some(g) = card() else { return };
+        let sc = scene();
+        let film = Film::new(40, 24);
+        let segs: Vec<u32> = (0..24 * 3).collect();
+        let speed = |lag: u64| {
+            let mut s = Session::new(g.clone(), &sc, &film, 0).unwrap();
+            s.lag = std::time::Duration::from_millis(lag);
+            let (t, n, mut at) = (Instant::now(), std::sync::atomic::AtomicU32::new(0), 0);
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            let take = |k: u64| {
+                let r = (at / 72, at % 72, k as u32);
+                at += k as u32;
+                Some(r)
+            };
+            s.run(&segs, &film, take, &|| t.elapsed().as_secs_f32() > 4.0, &|k| {
+                n.fetch_add(k, relaxed);
+            })
+            .unwrap();
+            eprintln!("wakeup {lag} ms late: {} samples, {} events per dispatch, clock: {}", n.load(relaxed), s.info.events, s.clock.is_some());
+            n.load(relaxed) as f32
+        };
+        // The driver may compile the shader at the first dispatch.
+        speed(0);
+        let (a, b) = (speed(0), speed(40));
+        assert!(b > 0.4 * a, "{a} samples without delays, {b} with them");
+    }
+
+    /// Counting from zero in the middle of a round loses and repeats nothing.
+    #[test]
+    fn long_rounds_restart_the_counter() {
+        let Some(g) = card() else { return };
+        let sc = scene();
+        let film = Film::new(40, 24);
+        let segs: Vec<u32> = (0..24 * 3).collect();
+        let mut s = Session::new(g, &sc, &film, 0).unwrap();
+        s.info.per_pass = 72 * 16;
+        s.gpu.queue.write_buffer(&s.segs, 0, bytemuck::cast_slice(&segs));
+        s.ranges = [[0, 0, 5 * 1152 + 160, 0], [5, 160, 4 * 1152 - 160, 5 * 1152 + 160]].into();
+        s.given = 9 * 1152;
+        let mut started = 0;
+        while started < 9 * 1152 {
+            s.submit();
+            started += s.collect(false).unwrap();
+            s.rebase();
+            assert_eq!(s.given, 9 * 1152 - started);
+        }
+        s.drain(&|| false).unwrap();
+        s.read_film(&film).unwrap();
+        let f = film.gpu.lock().unwrap();
+        assert!(f.iter().all(|p| p.n == 9), "{:?}", f.iter().map(|p| p.n).collect::<Vec<_>>());
     }
 }
