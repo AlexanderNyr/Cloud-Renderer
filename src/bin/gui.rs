@@ -4,7 +4,7 @@ use cloud_render::{gpu, post, render::*, settings::*};
 use cloud_render::i18n::{self, tr, trf};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,8 @@ struct App {
     zoom: f32,
     msg: (String, bool),
     saved: Arc<Mutex<Option<(String, bool)>>>,
+    /// Files being written now.
+    saving: Arc<AtomicUsize>,
     preset: &'static str,
     more: u32,
 }
@@ -92,6 +94,7 @@ impl App {
             zoom: 1.0,
             msg: (String::new(), false),
             saved: Default::default(),
+            saving: Default::default(),
             preset: "Summer cumulus",
             more: 512,
         }
@@ -211,7 +214,12 @@ impl App {
     fn develop(&mut self, ctx: &egui::Context) {
         let Some(j) = &self.job else { return };
         let pass = j.prog.pass.load(Relaxed);
-        if self.busy || (pass == 0 && j.prog.rows.load(Relaxed) == 0) {
+        if self.busy {
+            return;
+        }
+        if pass == 0 && j.prog.rows.load(Relaxed) == 0 {
+            // Nothing to show; a job that ended this way will not have more.
+            self.dirty &= !j.done.load(Relaxed);
             return;
         }
         self.busy = true;
@@ -223,18 +231,21 @@ impl App {
         let strength = if preview { p.denoise.max(0.6) } else if finished { p.denoise } else { 0.0 };
         let key = (id, if finished { pass } else { u32::MAX }, strength.to_bits());
         let cached = self.shown.as_ref().filter(|d| finished && d.key == key).map(|d| d.hdr.clone());
+        let alpha = j.settings.quality.transparent;
+        let side = ctx.input(|i| i.max_texture_side);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let t = Instant::now();
             let hdr = cached.unwrap_or_else(|| Arc::new(post::denoise(&film.snapshot(), strength)));
-            let c = post::develop(&hdr, &p);
+            // The same picture as in the saved file.
+            let c = if alpha { post::develop(&post::straight(&hdr), &p) } else { post::develop(&hdr, &p) };
             let px = c
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
                     let v = *c * 255.0 + 0.5;
                     let a = hdr.alpha[i];
-                    if a >= 0.999 {
+                    if !alpha || a >= 0.999 {
                         return Color32::from_rgb(v.x as u8, v.y as u8, v.z as u8);
                     }
                     // Transparency is shown over a checkerboard.
@@ -243,7 +254,7 @@ impl App {
                     Color32::from_rgb(m.x as u8, m.y as u8, m.z as u8)
                 })
                 .collect();
-            let img = egui::ColorImage { size: [hdr.w, hdr.h], pixels: px };
+            let img = fit_texture(egui::ColorImage { size: [hdr.w, hdr.h], pixels: px }, side);
             let _ = tx.send(Developed { job: id, preview, img, hdr, key, took: t.elapsed() });
             ctx.request_repaint();
         });
@@ -252,6 +263,8 @@ impl App {
     /// Saving in the background: denoising and compressing 4K takes seconds.
     fn save_to(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let Some(j) = &self.job else { return };
+        self.saving.fetch_add(1, Relaxed);
+        let saving = self.saving.clone();
         let (film, p, alpha) = (j.film.clone(), self.s.post.clone(), j.settings.quality.transparent);
         let (slot, ctx) = (self.saved.clone(), ctx.clone());
         self.msg = (tr("Saving…").into(), false);
@@ -268,8 +281,28 @@ impl App {
                 }
             }
             *slot.lock().unwrap() = Some(m);
+            saving.fetch_sub(1, Relaxed);
             ctx.request_repaint();
         });
+    }
+
+    /// Writes a finished or stopped frame once.
+    fn autosave_frame(&mut self, ctx: &egui::Context) {
+        let fin = self.job.as_ref().filter(|j| {
+            !j.preview && j.done.load(Relaxed) && j.prog.pass.load(Relaxed) > 0 && j.id != self.saved_job
+        });
+        if let Some(id) = fin.map(|j| j.id) {
+            self.saved_job = id;
+            if self.autosave {
+                let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
+                let _ = std::fs::create_dir_all(&dir);
+                let settings = self.job.as_ref().map(|j| Settings { post: self.s.post.clone(), ..j.settings.clone() });
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                // With its settings next to it, the frame can always be repeated or refined.
+                let _ = std::fs::write(dir.join(format!("cloud_{t}.json")), serde_json::to_string_pretty(&settings).unwrap());
+                self.save_to(vec![dir.join(format!("cloud_{t}.exr")), dir.join(format!("cloud_{t}.png"))], ctx);
+            }
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut Ui) {
@@ -309,7 +342,7 @@ impl App {
                 if let Some(p) = rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).pick_file() {
                     let r = std::fs::read_to_string(&p)
                         .map_err(|e| e.to_string())
-                        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()));
+                        .and_then(|t| Settings::parse(&t));
                     match r {
                         Ok(s) => {
                             self.s = s;
@@ -508,7 +541,8 @@ impl App {
             num(ui, &mut q.time_limit_min, 0.0..=1440.0, "Time limit, min (0 = none)", "");
             combo(ui, "Render on", &mut q.device, Device::ALL, Device::label);
             let names = gpu::known_names().unwrap_or_default();
-            if q.device != Device::Cpu && names.len() > 1 {
+            // Settings from another computer may name a card that is not here: let the user change that.
+            if q.device != Device::Cpu && (names.len() > 1 || !q.gpu.is_empty()) {
                 let now = if q.gpu.is_empty() { tr("Fastest") } else { q.gpu.as_str() };
                 let mut pick = q.gpu.clone();
                 egui::ComboBox::from_label(tr("Graphics card")).width(200.0).selected_text(now).show_ui(ui, |ui| {
@@ -577,7 +611,11 @@ impl App {
                     for (e, n) in post::FORMATS {
                         d = d.add_filter(tr(n), &[*e]);
                     }
-                    if let Some(p) = d.save_file() {
+                    if let Some(mut p) = d.save_file() {
+                        // Linux dialogs do not add it.
+                        if p.extension().is_none() {
+                            p.set_extension("png");
+                        }
                         self.save_to(vec![p], ctx);
                     }
                 }
@@ -644,6 +682,30 @@ impl App {
             ui.colored_label(c, &self.msg.0);
         }
     }
+}
+
+/// A frame larger than the graphics driver accepts is shown reduced by a whole factor.
+fn fit_texture(img: egui::ColorImage, side: usize) -> egui::ColorImage {
+    let [w, h] = img.size;
+    let f = w.max(h).div_ceil(side.max(1)).max(1);
+    if f == 1 {
+        return img;
+    }
+    let size = [w.div_ceil(f), h.div_ceil(f)];
+    let pixels = (0..size[0] * size[1])
+        .map(|i| {
+            let (x, y) = (i % size[0] * f, i / size[0] * f);
+            let (mut sum, mut n) = ([0u32; 3], 0);
+            for b in y..(y + f).min(h) {
+                for c in &img.pixels[b * w + x..b * w + (x + f).min(w)] {
+                    sum = [sum[0] + c.r() as u32, sum[1] + c.g() as u32, sum[2] + c.b() as u32];
+                    n += 1;
+                }
+            }
+            Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
+        })
+        .collect();
+    egui::ColorImage { size, pixels }
 }
 
 fn hms(s: f32) -> String {
@@ -734,7 +796,12 @@ impl eframe::App for App {
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| ui.image((t.id(), size * k))).inner
             };
             if preview && resp.dragged() && !self.final_running() {
-                let k = self.s.camera.fov / resp.rect.width().max(1.0);
+                let angle = match self.s.camera.projection {
+                    Projection::Perspective => self.s.camera.fov,
+                    Projection::Fisheye => 180.0,
+                    Projection::Panorama => 360.0,
+                };
+                let k = angle / resp.rect.width().max(1.0);
                 let c = &mut self.s.camera;
                 let d = resp.drag_delta() * k;
                 c.yaw = (c.yaw - d.x + 180.0).rem_euclid(360.0) - 180.0;
@@ -754,7 +821,9 @@ impl eframe::App for App {
             }
         }
         let stale = self.previewed.as_ref() != Some(&cmp);
-        if self.live && !self.final_running() && stale {
+        // A frame that finished a moment ago is not processed yet: a preview must not replace it unsaved.
+        let pending = self.job.as_ref().is_some_and(|j| !j.preview && j.took.is_none());
+        if self.live && !pending && stale {
             let quiet = self.changed_at.elapsed() > Duration::from_millis(250);
             if self.previewed.is_none() || quiet {
                 self.start(true, ctx);
@@ -771,21 +840,21 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
-        // Autosave of a finished or stopped frame.
-        let fin = self.job.as_ref().filter(|j| {
-            !j.preview && j.done.load(Relaxed) && j.prog.pass.load(Relaxed) > 0 && j.id != self.saved_job
-        });
-        if let Some(id) = fin.map(|j| j.id) {
-            self.saved_job = id;
-            if self.autosave {
-                let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
-                let _ = std::fs::create_dir_all(&dir);
-                let settings = self.job.as_ref().map(|j| Settings { post: self.s.post.clone(), ..j.settings.clone() });
-                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                // With its settings next to it, the frame can always be repeated or refined.
-                let _ = std::fs::write(dir.join(format!("cloud_{t}.json")), serde_json::to_string_pretty(&settings).unwrap());
-                self.save_to(vec![dir.join(format!("cloud_{t}.exr")), dir.join(format!("cloud_{t}.png"))], ctx);
-            }
+        self.autosave_frame(ctx);
+    }
+
+    /// Closing the window in the middle of a render keeps what is done, and files are written to the end.
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        let ctx = egui::Context::default();
+        let final_job = self.final_running();
+        self.stop();
+        let t = Instant::now();
+        while final_job && self.running() && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.autosave_frame(&ctx);
+        while self.saving.load(Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -830,4 +899,35 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_frames_fit_the_texture_limit() {
+        let img = |w: usize, h: usize| egui::ColorImage {
+            size: [w, h],
+            pixels: (0..w * h).map(|i| if i % w % 2 == 0 { Color32::BLACK } else { Color32::from_rgb(200, 100, 50) }).collect(),
+        };
+        assert_eq!(fit_texture(img(64, 32), 64).size, [64, 32]);
+        let s = fit_texture(img(130, 40), 65);
+        assert_eq!((s.size, s.pixels.len()), ([65, 20], 1300));
+        assert!(s.pixels.iter().all(|c| *c == Color32::from_rgb(100, 50, 25)));
+        // Sizes that do not divide evenly keep their last row and column.
+        assert_eq!(fit_texture(img(101, 33), 40).size, [34, 11]);
+    }
+
+    #[test]
+    fn durations() {
+        i18n::set(0);
+        assert_eq!([hms(-3.0), hms(59.9), hms(60.0), hms(3725.0)], ["0 s", "59 s", "1 min 0 s", "1 h 2 min"]);
+    }
+
+    #[test]
+    fn at_least_one_thread() {
+        assert!(threads(0) >= 1);
+        assert_eq!(threads(5), 5);
+    }
 }

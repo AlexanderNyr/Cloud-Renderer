@@ -24,13 +24,19 @@ CloudRenderCli - renders one frame of clouds
   --set path=value    any setting: --set sun.elevation=12 --set layers.0.lwc=0.8
   --dump FILE         write the resulting settings to JSON and exit
   --list              list the scenes
+  --version           print the version
 ";
 
 fn set(v: &mut serde_json::Value, kv: &str) -> Result<(), String> {
     let (path, val) = kv.split_once('=').ok_or("--set expects path=value")?;
     let ptr = format!("/{}", path.replace('.', "/"));
     let slot = v.pointer_mut(&ptr).ok_or(format!("no such setting: {path}"))?;
-    *slot = serde_json::from_str(val).unwrap_or_else(|_| val.into());
+    let text = slot.is_string();
+    *slot = match serde_json::from_str(val) {
+        // A name such as 1060 is still text.
+        Ok(v) if !text || matches!(v, serde_json::Value::String(_)) => v,
+        _ => val.into(),
+    };
     Ok(())
 }
 
@@ -42,6 +48,10 @@ fn run() -> Result<(), String> {
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
             print!("{HELP}");
+            return Ok(());
+        }
+        if k == "--version" || k == "-V" {
+            println!("cloud-renderer {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         if k == "--gpus" {
@@ -64,7 +74,7 @@ fn run() -> Result<(), String> {
             }
             "--settings" => {
                 let t = std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?;
-                s = serde_json::from_str(&t).map_err(|e| format!("{v}: {e}"))?;
+                s = Settings::parse(&t).map_err(|e| format!("{v}: {e}"))?;
             }
             "--out" => out = v,
             "--size" => {
@@ -93,14 +103,17 @@ fn run() -> Result<(), String> {
     for kv in &sets {
         set(&mut j, kv)?;
     }
-    let s: Settings = serde_json::from_value(j).map_err(|e| e.to_string())?;
+    let mut s: Settings = serde_json::from_value(j).map_err(|e| e.to_string())?;
+    if !(1..=32768).contains(&s.quality.width) || !(1..=32768).contains(&s.quality.height) {
+        return Err("width and height must be from 1 to 32768".into());
+    }
+    s.sanitize();
     if let Some(f) = dump {
         return std::fs::write(&f, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string());
     }
     let q = &s.quality;
-    if q.width == 0 || q.height == 0 || q.width > 32768 || q.height > 32768 {
-        return Err("width and height must be from 1 to 32768".into());
-    }
+    // Better now than after hours of rendering.
+    post::check_path(Path::new(&out))?;
     rayon::ThreadPoolBuilder::new().num_threads(q.threads as usize).build_global().map_err(|e| e.to_string())?;
     let p = Progress::default();
     let t0 = Instant::now();
@@ -113,13 +126,17 @@ fn run() -> Result<(), String> {
     );
     let film = Film::new(q.width as usize, q.height as usize);
     let t1 = Instant::now();
-    std::thread::scope(|sp| {
-        sp.spawn(|| render(&sc, &film, &p, q.spp.max(1)));
-        while !p.finished.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(500));
+    let took = std::thread::scope(|sp| {
+        let job = sp.spawn(|| {
+            render(&sc, &film, &p, q.spp);
+            t1.elapsed()
+        });
+        // `is_finished` is also true after a panic, so an internal error cannot hang the program.
+        while !job.is_finished() {
+            std::thread::park_timeout(Duration::from_millis(200));
             let f = p.pass.load(Ordering::Relaxed) as f32
                 + p.rows.load(Ordering::Relaxed) as f32 / q.height as f32;
-            let f = (f / q.spp.max(1) as f32).min(1.0);
+            let f = (f / q.spp as f32).min(1.0);
             let el = t1.elapsed().as_secs_f32();
             eprint!(
                 "\r{:5.1}%  elapsed {:.0} s, left ~{:.0} s, active tiles {}%   ",
@@ -129,9 +146,12 @@ fn run() -> Result<(), String> {
                 p.active.load(Ordering::Relaxed) / 10
             );
         }
+        eprintln!();
+        job.join()
     });
-    eprintln!("\nRender: {:.1} s", t1.elapsed().as_secs_f32());
+    let took = took.map_err(|_| "the render failed")?.as_secs_f64();
     let (c, g) = (p.cpu_samples.load(Ordering::Relaxed) as f64, p.gpu_samples.load(Ordering::Relaxed) as f64);
+    eprintln!("Render: {took:.1} s, {:.3} million samples/s", (c + g) * 1e-6 / took.max(1e-3));
     if let Some(e) = &*p.gpu_error.lock().unwrap() {
         eprintln!("The GPU is not used: {e}");
     }

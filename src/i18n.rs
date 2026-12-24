@@ -111,6 +111,7 @@ mod tests {
         names.extend(post::FORMATS.iter().map(|p| p.1));
         names.extend(CloudKind::ALL.iter().map(|x| x.label()));
         names.extend(GroundKind::ALL.iter().map(|x| x.label()));
+        names.extend(Device::ALL.iter().map(|x| x.label()));
         names.extend(Projection::ALL.iter().map(|x| x.label()));
         names.extend(ToneMap::ALL.iter().map(|x| x.label()));
         for n in names {
@@ -124,6 +125,32 @@ mod tests {
         let src = [include_str!("bin/gui.rs"), include_str!("settings.rs"), include_str!("post.rs")].concat();
         for k in TABLES[1].keys() {
             assert!(src.contains(&format!("\"{k}\"")), "unused key: {k}");
+        }
+    }
+
+    #[test]
+    fn placeholders_are_filled_in_order() {
+        // No other test changes the language.
+        assert_eq!(trf("Saved: {}", &[&"a{}b"]), "Saved: a{}b");
+        assert_eq!(trf("Could not save {}: {}", &[&"x", &7]), "Could not save x: 7");
+        assert_eq!(trf("Could not save {}: {}", &[&"x"]), "Could not save x: ");
+        assert_eq!(tr("no such key"), "no such key");
+    }
+
+    #[test]
+    fn languages_are_in_the_agreed_order() {
+        assert_eq!(LANGS.iter().map(|l| l.code).collect::<Vec<_>>(), ["en", "zh-CN", "ja", "ru", "es", "de", "pt", "fr", "ko"]);
+    }
+
+    /// Every string shown by the window must be in the locale files, otherwise it stays English unnoticed.
+    #[test]
+    fn window_has_no_untranslated_strings() {
+        let src = include_str!("bin/gui.rs");
+        for f in ["tr(\"", "trf(\n                    \"", "trf(\""] {
+            for part in src.split(f).skip(1) {
+                let k = &part[..part.find('"').unwrap()];
+                assert!(TABLES[1].contains_key(k), "not translated: {k}");
+            }
         }
     }
 }

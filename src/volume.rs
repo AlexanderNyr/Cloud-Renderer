@@ -13,6 +13,8 @@ const N: usize = B + 1;
 const N3: usize = N * N * N;
 const EMPTY: u32 = u32::MAX;
 pub(crate) const DT: usize = 64;
+/// The table of bricks alone takes gigabytes beyond this.
+const MAX_BRICKS: f64 = (1u64 << 26) as f64;
 
 pub struct Volume {
     pub(crate) origin: Vec3,
@@ -33,18 +35,28 @@ pub struct Volume {
     pub mid_alt: f32,
 }
 
+/// Brick size and grid dimensions: `bricks` along the longest side, fewer if the grid would be too large.
+fn grid(size: Vec3, longest: f32, mut bricks: usize) -> (f32, IVec3) {
+    loop {
+        // When repeating, the X/Z domain must divide evenly into bricks.
+        let brick = longest / bricks as f32;
+        let n = (size / brick - 1e-3).ceil().max(Vec3::ONE);
+        if n.x as f64 * n.y as f64 * n.z as f64 <= MAX_BRICKS || bricks == 1 {
+            return (brick, n.as_ivec3());
+        }
+        bricks = (bricks * 9 / 10).max(1);
+    }
+}
+
 impl Volume {
     /// `None` if the render was cancelled.
     pub fn bake(l: &CloudLayer, voxel_scale: f32, cancel: &AtomicBool, progress: &AtomicUsize) -> Option<Volume> {
         let shape = Shape::new(l);
         let vox = ((l.voxels as f32 * voxel_scale) as usize).clamp(32, 8192);
         let longest = if shape.repeat { shape.size.x } else { shape.size.max_element() };
-        let bricks = vox.div_ceil(B);
-        // When repeating, the X/Z domain must divide evenly into bricks.
-        let brick = longest / bricks as f32;
-        let dims = (shape.size / brick - 1e-3).ceil().as_ivec3().max(IVec3::ONE);
+        let (brick, dims) = grid(shape.size, longest, vox.div_ceil(B));
         let voxel = brick / B as f32;
-        let total = (dims.x * dims.y * dims.z) as usize;
+        let total = dims.x as usize * dims.y as usize * dims.z as usize;
 
         let mut bins: Vec<Vec<u32>> = vec![];
         if shape.uses_prims() {
@@ -137,6 +149,11 @@ impl Volume {
                 .collect();
             if cancel.load(Ordering::Relaxed) {
                 return None;
+            }
+            // Growing by hand: a failed allocation must end this render, not the whole program.
+            let need = part.len() * N3;
+            if data.try_reserve(need).is_err() && data.try_reserve_exact(need).is_err() {
+                panic!("not enough memory for the voxels");
             }
             for (i, m, v) in part {
                 index[i] = maxd.len() as u32;
@@ -375,5 +392,116 @@ mod tests {
                 assert!((a - e).abs() < 0.01 && (b - e).abs() < 0.01, "{e} {a} {b}");
             }
         }
+    }
+
+    fn bake(l: &CloudLayer, k: f32) -> Volume {
+        Volume::bake(l, k, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap()
+    }
+
+    #[test]
+    fn grid_covers_the_cloud_and_stays_reasonable() {
+        for (size, longest, n) in [
+            (Vec3::new(3000.0, 1500.0, 2800.0), 3000.0, 64),
+            (Vec3::new(14000.0, 500.0, 14000.0), 14000.0, 1024),
+            // A tall narrow tile and a huge cube would need far too many bricks.
+            (Vec3::new(1000.0, 60000.0, 1000.0), 1000.0, 1024),
+            (Vec3::splat(9000.0), 9000.0, 1024),
+        ] {
+            let (brick, dims) = grid(size, longest, n);
+            assert!((dims.as_vec3() * brick * 1.001).cmpge(size).all(), "{size} {brick} {dims}");
+            assert!(dims.x as f64 * dims.y as f64 * dims.z as f64 <= MAX_BRICKS);
+            assert!(brick >= longest / n as f32);
+            // The period of a repeating tile is exact.
+            let x = longest / brick;
+            assert!((x - x.round()).abs() < 1e-2);
+        }
+        assert_eq!(grid(Vec3::splat(100.0), 100.0, 7).1, IVec3::splat(7));
+    }
+
+    /// Delta tracking is exact only if no density exceeds the majorant of its brick.
+    #[test]
+    fn density_never_exceeds_the_majorant() {
+        for &kind in CloudKind::ALL {
+            let v = bake(&CloudLayer { voxels: 128, ..CloudLayer::of(kind) }, 1.0);
+            let mut r = Rng::new(9, 1);
+            let mut some = 0;
+            for _ in 0..20_000 {
+                let u = Vec3::new(r.f(), r.f(), r.f()) * v.dims.as_vec3();
+                let c = u.floor().as_ivec3().min(v.dims - 1);
+                let b = v.index[((c.y * v.dims.z + c.z) * v.dims.x + c.x) as usize];
+                if b != EMPTY {
+                    let d = v.density(b, c, v.origin + u * v.brick);
+                    assert!((0.0..=v.maxd[b as usize] + 1e-6).contains(&d), "{kind:?}: {d} > {}", v.maxd[b as usize]);
+                    some += (d > 0.0) as u32;
+                }
+            }
+            assert!(some > 50, "{kind:?}: only {some} points inside");
+        }
+    }
+
+    #[test]
+    fn baking_does_not_depend_on_threads() {
+        let l = CloudLayer { voxels: 96, ..CloudLayer::of(CloudKind::CumulusField) };
+        let on = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| bake(&l, 1.0));
+        let (a, b) = (on(1), on(4));
+        assert!(a.index == b.index && a.data == b.data && a.maxd == b.maxd && a.detail == b.detail);
+    }
+
+    #[test]
+    fn repeating_layer_is_seamless() {
+        let l = CloudLayer { voxels: 128, detail: 0.0, lwc: 0.01, ..CloudLayer::of(CloudKind::Stratocumulus) };
+        let v = bake(&l, 1.0);
+        let size = v.dims.x as f32 * v.brick;
+        let od = |o: Vec3, d: Vec3| {
+            let mut s = 0.0;
+            v.walk(o, d, 0.0, 3000.0, |b, c, ta, tb| {
+                s += (0..50).map(|i| v.density(b, c, o + d * (ta + (tb - ta) * (i as f32 + 0.5) / 50.0))).sum::<f32>() * (tb - ta) / 50.0;
+                false
+            });
+            s
+        };
+        let mut hits = 0;
+        for i in 0..200 {
+            // Rays that cross the edges of the tile, and the same rays some tiles away.
+            let o = Vec3::new(size * 0.5 - 700.0, 1000.0, i as f32 * 60.0 - 6000.0);
+            let d = Vec3::new(1.0, 0.25, 0.1).normalize();
+            let (a, b) = (od(o, d), od(o + Vec3::new(size * 2.0, 0.0, -size), d));
+            assert!((a - b).abs() < 1.0 + 0.02 * a, "{a} {b}");
+            hits += (a > 10.0) as u32;
+        }
+        assert!(hits > 50);
+        let one = bake(&CloudLayer { repeat: false, ..l }, 1.0);
+        let mut r = Rng::new(1, 1);
+        let far = Vec3::new(size * 2.0, 1300.0, 0.0);
+        assert_eq!(one.transmittance(far, Vec3::X, 9000.0, 1.0, &mut r), 1.0);
+    }
+
+    #[test]
+    fn cancelled_and_empty() {
+        let l = CloudLayer { voxels: 64, ..Default::default() };
+        assert!(Volume::bake(&l, 1.0, &AtomicBool::new(true), &AtomicUsize::new(0)).is_none());
+        // No water: nothing to hit.
+        let v = bake(&CloudLayer { lwc: 0.0, ..l.clone() }, 1.0);
+        let mut r = Rng::new(1, 1);
+        let (o, d) = (Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        assert_eq!(v.transmittance(o, d, 1e5, 1.0, &mut r), 1.0);
+        assert!(v.sample(o, d, 1e5, 1.0, &mut r).is_none());
+        // Progress reaches the end.
+        let p = AtomicUsize::new(0);
+        Volume::bake(&l, 1.0, &AtomicBool::new(false), &p).unwrap();
+        assert!(p.load(Ordering::Relaxed) > 900);
+    }
+
+    #[test]
+    fn thick_cloud_blocks_light_and_rays_can_start_inside() {
+        let v = bake(&CloudLayer { voxels: 128, ..Default::default() }, 1.0);
+        let mut r = Rng::new(1, 1);
+        let mid = v.origin + v.dims.as_vec3() * v.brick * 0.5;
+        for d in [Vec3::X, -Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1.0, 1.0, 1.0).normalize()] {
+            assert!(v.transmittance(mid - d * 9000.0, d, 20000.0, 1.0, &mut r) < 0.01);
+            assert!(v.sample(mid, d, 20000.0, 1.0, &mut r).is_some_and(|t| t < 1500.0));
+        }
+        // A hit is never farther than the end of the ray.
+        assert!((0..200).all(|_| v.sample(mid, Vec3::X, 5.0, 1.0, &mut r).is_none_or(|t| t <= 5.0)));
     }
 }

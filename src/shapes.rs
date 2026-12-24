@@ -157,7 +157,12 @@ impl Shape {
                     prims.iter().map(|p| p.c.y + p.r.y).fold(l.base_alt, f32::max) + margin
                 }
                 CloudKind::Cirrus => l.base_alt + h,
-                _ => l.base_alt + h * 1.45 + l.billow_size * l.billow_strength * 0.5,
+                // Room for the tallest cells (see `sdf_layer`) with their billows, wisps and warping on top.
+                _ => {
+                    let wisps = l.edge * lerp(1.0, 4.0, l.wisp) * 0.75;
+                    let bumps = (l.billow_size * l.billow_strength * 0.65 + wisps) / 0.75;
+                    l.base_alt + h * 1.4 + bumps + l.billow_size * l.warp * 0.7
+                }
             };
             let y0 = l.base_alt - l.base_rough * 2.0 - l.edge;
             (
@@ -357,5 +362,88 @@ impl Shape {
         let dens = x * x * (3.0 - 2.0 * x);
         // Water content grows with height almost adiabatically.
         dens * lwc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(s: &Shape, n: usize) -> Vec<f32> {
+        let mut r = Rng::new(1, 1);
+        (0..n).map(|_| s.density(s.origin + s.size * Vec3::new(r.f(), r.f(), r.f()), &s.prims)).collect()
+    }
+
+    #[test]
+    fn every_kind_is_a_partly_filled_box() {
+        for &kind in CloudKind::ALL {
+            let s = Shape::new(&CloudLayer::of(kind));
+            assert!(s.size.min_element() > 0.0 && s.origin.is_finite() && s.size.is_finite());
+            let v = probe(&s, 3000);
+            assert!(v.iter().all(|d| (0.0..=1.0).contains(d)), "{kind:?}");
+            let full = v.iter().filter(|d| **d > 0.0).count();
+            assert!(full > 15 && full < 2900, "{kind:?}: {full} of 3000");
+        }
+    }
+
+    /// Clouds must not be cut off by the walls of their box.
+    #[test]
+    fn nothing_sticks_out_of_the_box() {
+        for &kind in CloudKind::ALL {
+            let s = Shape::new(&CloudLayer::of(kind));
+            let mut r = Rng::new(2, 2);
+            let hero = matches!(kind, CloudKind::Cumulus | CloudKind::Cumulonimbus);
+            for _ in 0..3000 {
+                let mut u = Vec3::new(r.f(), r.f(), r.f());
+                // The sides of a repeating layer are not walls.
+                let a = if hero { (r.f() * 3.0) as usize } else { 1 };
+                u[a] = if r.f() < 0.5 { 0.0 } else { 1.0 };
+                let d = s.density(s.origin + s.size * u, &s.prims);
+                assert!(d < 0.02, "{kind:?}: {d} at {u}");
+            }
+        }
+    }
+
+    #[test]
+    fn seed_changes_the_shape_and_repeats_it() {
+        for &kind in CloudKind::ALL {
+            let l = CloudLayer::of(kind);
+            let v = probe(&Shape::new(&l), 800);
+            assert_eq!(v, probe(&Shape::new(&l), 800));
+            assert_ne!(v, probe(&Shape::new(&CloudLayer { seed: 8, ..l }), 800), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn coverage_controls_the_amount_of_cloud() {
+        for kind in [CloudKind::CumulusField, CloudKind::Stratocumulus, CloudKind::Altocumulus, CloudKind::Stratus, CloudKind::Cirrus] {
+            let v = [0.2, 0.5, 0.9].map(|coverage| {
+                let s = Shape::new(&CloudLayer { coverage, ..CloudLayer::of(kind) });
+                probe(&s, 4000).iter().filter(|d| **d > 0.05).count()
+            });
+            assert!(v[0] < v[1] && v[1] < v[2], "{kind:?}: {v:?}");
+        }
+    }
+
+    /// Culling is only an optimization: the density stays the same.
+    #[test]
+    fn culling_does_not_change_the_density() {
+        for kind in [CloudKind::Cumulus, CloudKind::Cumulonimbus, CloudKind::CumulusField] {
+            let s = Shape::new(&CloudLayer::of(kind));
+            let mut r = Rng::new(3, 3);
+            let half = s.size.max_element() / 80.0;
+            let (mut full, mut wrong) = (0, 0);
+            for _ in 0..1500 {
+                let mid = s.origin + s.size * Vec3::new(r.f(), r.f(), r.f());
+                let mut near = s.prims.clone();
+                let some = s.cull(mid, half * 1.7321, &mut near);
+                let p = mid + Vec3::new(r.range(-half, half), r.range(-half, half), r.range(-half, half));
+                let exact = s.density(p, &s.prims);
+                let fast = if some { s.density(p, &near) } else { 0.0 };
+                full += (exact > 0.0) as u32;
+                wrong += ((exact - fast).abs() > 0.02) as u32;
+            }
+            assert!(full > 30 && wrong * 200 <= full, "{kind:?}: {wrong} of {full} differ");
+        }
     }
 }

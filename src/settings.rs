@@ -310,6 +310,104 @@ pub const QUALITY_PRESETS: &[(&str, u32, u32, f32)] = &[
     ("Maximum", 8192, 2000, 2.0),
 ];
 
+impl Settings {
+    /// Reads JSON written by the program or by hand. Missing fields get their defaults, impossible values are
+    /// brought into range.
+    pub fn parse(text: &str) -> Result<Settings, String> {
+        // Notepad likes to add a byte order mark.
+        let mut s: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        s.sanitize();
+        Ok(s)
+    }
+
+    /// Limits values that would break the math (division by zero, infinities) or exhaust the memory.
+    /// Everything the window can set passes unchanged.
+    pub fn sanitize(&mut self) {
+        fn lim(v: &mut f32, lo: f32, hi: f32) {
+            *v = if v.is_nan() { lo } else { v.clamp(lo, hi) };
+        }
+        fn rgb(c: &mut [f32; 3], hi: f32) {
+            c.iter_mut().for_each(|v| lim(v, 0.0, hi));
+        }
+        for l in &mut self.layers {
+            lim(&mut l.base_alt, 0.0, 50_000.0);
+            lim(&mut l.height, 20.0, 50_000.0);
+            lim(&mut l.width, 20.0, 200_000.0);
+            lim(&mut l.pos_x, -1e6, 1e6);
+            lim(&mut l.pos_z, -1e6, 1e6);
+            lim(&mut l.domain_km, 1.0, 500.0);
+            lim(&mut l.coverage, 0.0, 1.0);
+            l.turrets = l.turrets.clamp(1, 500);
+            lim(&mut l.shear, -50_000.0, 50_000.0);
+            lim(&mut l.wind_dir, -3600.0, 3600.0);
+            lim(&mut l.billow_size, 5.0, 50_000.0);
+            lim(&mut l.billow_strength, 0.0, 5.0);
+            l.octaves = l.octaves.clamp(1, 9);
+            lim(&mut l.gain, 0.01, 1.0);
+            lim(&mut l.warp, 0.0, 5.0);
+            lim(&mut l.edge, 0.5, 5000.0);
+            lim(&mut l.wisp, 0.0, 1.0);
+            lim(&mut l.base_rough, 0.0, 5000.0);
+            lim(&mut l.detail, 0.0, 1.0);
+            lim(&mut l.lwc, 0.0, 100.0);
+            lim(&mut l.droplet, 1.0, 1000.0);
+            lim(&mut l.adiabatic, 0.0, 1.0);
+            lim(&mut l.absorption, 0.0, 1.0);
+            l.voxels = l.voxels.clamp(32, 8192);
+        }
+        let a = &mut self.sun;
+        lim(&mut a.elevation, -90.0, 90.0);
+        lim(&mut a.azimuth, -3600.0, 3600.0);
+        lim(&mut a.angular_diameter, 0.04, 30.0);
+        lim(&mut a.intensity, 0.0, 1e4);
+        rgb(&mut a.color, 100.0);
+        let a = &mut self.atmosphere;
+        lim(&mut a.rayleigh, 0.0, 100.0);
+        lim(&mut a.haze, 0.0, 1000.0);
+        lim(&mut a.haze_height, 0.05, 50.0);
+        lim(&mut a.haze_g, 0.0, 0.98);
+        lim(&mut a.ozone, 0.0, 100.0);
+        lim(&mut a.multi_scatter, 0.0, 10.0);
+        rgb(&mut a.ground_albedo, 1.0);
+        a.steps = a.steps.clamp(4, 256);
+        let g = &mut self.ground;
+        lim(&mut g.variation, 0.0, 1.0);
+        lim(&mut g.wind, 0.0, 100.0);
+        lim(&mut g.waves, 0.0, 1.2);
+        rgb(&mut g.water_color, 1.0);
+        let c = &mut self.camera;
+        lim(&mut c.x, -1e6, 1e6);
+        lim(&mut c.alt, 1.0, 90_000.0);
+        lim(&mut c.z, -1e6, 1e6);
+        for v in [&mut c.yaw, &mut c.pitch, &mut c.roll] {
+            lim(v, -3600.0, 3600.0);
+        }
+        lim(&mut c.fov, 1.0, 170.0);
+        let q = &mut self.quality;
+        q.width = q.width.clamp(1, 32768);
+        q.height = q.height.clamp(1, 32768);
+        q.spp = q.spp.clamp(1, 1 << 24);
+        q.max_bounces = q.max_bounces.clamp(1, 1_000_000);
+        lim(&mut q.noise_threshold, 0.0, 100.0);
+        lim(&mut q.clamp, 0.0, 1e6);
+        lim(&mut q.max_distance_km, 1.0, 2000.0);
+        q.threads = q.threads.min(1024);
+        lim(&mut q.time_limit_min, 0.0, 1e6);
+        lim(&mut q.voxel_scale, 0.01, 16.0);
+        let p = &mut self.post;
+        lim(&mut p.ev, -30.0, 30.0);
+        lim(&mut p.temperature, -4.0, 4.0);
+        lim(&mut p.tint, -4.0, 4.0);
+        lim(&mut p.contrast, 0.0, 10.0);
+        lim(&mut p.saturation, 0.0, 10.0);
+        lim(&mut p.bloom, 0.0, 1.0);
+        lim(&mut p.bloom_radius, 0.0, 50.0);
+        lim(&mut p.vignette, 0.0, 1.0);
+        lim(&mut p.grain, 0.0, 10.0);
+        lim(&mut p.denoise, 0.0, 10.0);
+    }
+}
+
 /// Ready-made scenes: (CLI name, title, settings).
 pub fn presets() -> Vec<(&'static str, &'static str, Settings)> {
     let ocean = Ground { kind: GroundKind::Ocean, ..Default::default() };
@@ -405,4 +503,87 @@ pub fn presets() -> Vec<(&'static str, &'static str, Settings)> {
             },
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trip() {
+        for (name, _, mut s) in presets() {
+            s.quality.gpu = "Radeon \"RX\" 580 / ゲーム".into();
+            assert_eq!(Settings::parse(&serde_json::to_string_pretty(&s).unwrap()).unwrap(), s, "{name}");
+        }
+    }
+
+    #[test]
+    fn missing_fields_get_defaults() {
+        assert_eq!(Settings::parse("{}").unwrap(), Settings::default());
+        let s = Settings::parse(r#"{"sun":{"elevation":3},"layers":[{"kind":"Cirrus"},{}]}"#).unwrap();
+        assert_eq!((s.sun.elevation, s.sun.azimuth), (3.0, SunCfg::default().azimuth));
+        assert_eq!((s.layers.len(), s.layers[0].kind, s.layers[1].kind), (2, CloudKind::Cirrus, CloudKind::Cumulus));
+        // Fields of other versions are ignored; Notepad's byte order mark too.
+        assert_eq!(Settings::parse("\u{feff}{\"future\": 1}").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn broken_json_is_an_error() {
+        for t in ["", "{", "[1]", r#"{"sun": 5}"#, r#"{"layers":[{"kind":"Tornado"}]}"#, r#"{"quality":{"spp":-1}}"#] {
+            assert!(Settings::parse(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn valid_settings_are_not_changed() {
+        let all = presets().into_iter().map(|p| p.2).chain(CloudKind::ALL.iter().map(|k| Settings {
+            layers: vec![CloudLayer::of(*k)],
+            ..Default::default()
+        }));
+        for s in all {
+            let mut t = s.clone();
+            t.sanitize();
+            assert_eq!(s, t);
+        }
+    }
+
+    #[test]
+    fn impossible_values_are_limited() {
+        let t = r#"{
+            "layers": [{"height": 0, "width": -5, "billow_size": 0, "domain_km": 1e39, "gain": 0, "octaves": 99,
+                        "voxels": 4000000000, "droplet": 0, "lwc": -1, "edge": 0}],
+            "sun": {"elevation": 1e39, "angular_diameter": 0, "color": [-1, 1e39, 1]},
+            "atmosphere": {"haze_height": 0, "haze_g": 1, "steps": 0},
+            "camera": {"alt": -50, "fov": 0},
+            "quality": {"width": 0, "height": 4000000000, "spp": 0, "max_bounces": 0, "threads": 4000000000, "voxel_scale": -1}
+        }"#;
+        let s = Settings::parse(t).unwrap();
+        let l = &s.layers[0];
+        assert!(l.height > 0.0 && l.width > 0.0 && l.billow_size > 0.0 && l.domain_km <= 500.0 && l.gain > 0.0);
+        assert!(l.octaves == 9 && l.voxels == 8192 && l.droplet > 0.0 && l.lwc == 0.0 && l.edge > 0.0);
+        assert!(s.sun.elevation == 90.0 && s.sun.color == [0.0, 100.0, 1.0] && s.sun.angular_diameter > 0.0);
+        assert!(s.atmosphere.haze_g < 1.0 && s.atmosphere.haze_height > 0.0 && s.atmosphere.steps == 4);
+        assert!(s.camera.alt == 1.0 && s.camera.fov == 1.0);
+        let q = &s.quality;
+        assert_eq!((q.width, q.height, q.spp, q.max_bounces, q.threads), (1, 32768, 1, 1, 1024));
+        let mut n = Settings::default();
+        n.camera.yaw = f32::NAN;
+        n.post.ev = f32::INFINITY;
+        n.sanitize();
+        assert!(n.camera.yaw.is_finite() && n.post.ev == 30.0 && n == n.clone());
+    }
+
+    #[test]
+    fn scene_names_are_unique() {
+        let mut v: Vec<_> = presets().iter().flat_map(|p| [p.0, p.1]).collect();
+        let n = v.len();
+        v.sort_unstable();
+        v.dedup();
+        assert_eq!(v.len(), n);
+    }
+
+    #[test]
+    fn quality_presets_go_up() {
+        assert!(QUALITY_PRESETS.windows(2).all(|w| w[0].1 < w[1].1 && w[0].2 < w[1].2 && w[0].3 < w[1].3));
+    }
 }

@@ -43,7 +43,6 @@ pub struct Progress {
     pub target: AtomicU32,
     /// Share of tiles that have not converged yet, ‰.
     pub active: AtomicUsize,
-    pub finished: AtomicBool,
     /// The result will not be needed: do not finish the paths in flight.
     pub discard: AtomicBool,
     pub cpu_samples: AtomicU64,
@@ -555,7 +554,6 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
         }
     }
     film.merge_gpu();
-    p.finished.store(true, Ordering::Relaxed);
 }
 
 fn cpu_loop(sc: &Scene, film: &Film, queue: &Queue, segs: &[u32], run: u32, stop: &(dyn Fn() -> bool + Sync), done: &(dyn Fn(u64) + Sync)) {
@@ -823,6 +821,262 @@ mod tests {
             });
             assert!(p.gpu_error.lock().unwrap().is_some(), "the loss went unnoticed");
             assert!(counts(&film).iter().all(|n| *n >= 400), "{device:?}: holes in the frame");
+        }
+    }
+
+    fn pixels(f: &Film) -> Vec<Px> {
+        f.rows.iter().flat_map(|r| r.lock().unwrap().clone()).collect()
+    }
+    fn mean(h: &Hdr) -> f32 {
+        h.rgb.iter().map(|c| lum(*c)).sum::<f32>() / h.rgb.len() as f32
+    }
+
+    /// Whoever takes the work, every segment is handed out exactly once.
+    #[test]
+    fn queue_gives_out_everything_once() {
+        let n = 100_003u64;
+        let q = Queue { first_pass: 5, per_pass: 97, left: Mutex::new(vec![(60_000, n), (0, 60_000)]) };
+        let seen: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        std::thread::scope(|t| {
+            for k in 0..4 {
+                let (q, seen) = (&q, &seen);
+                t.spawn(move || {
+                    while let Some((a, b)) = q.take([1, 4, 1000, 7][k], k == 2) {
+                        assert!(a < b);
+                        (a..b).for_each(|i| {
+                            seen[i as usize].fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+        assert!(q.is_empty() && seen.iter().all(|s| s.load(Ordering::Relaxed) == 1));
+        assert_eq!((q.pass(0), q.pass(96), q.pass(97), q.pass(200)), ((5, 0), (5, 96), (6, 0), (7, 6)));
+    }
+
+    /// The same picture for any number of threads. Sums may differ in the last digit: the order of addition varies.
+    #[test]
+    fn threads_do_not_change_the_result() {
+        let s = small(Settings::default(), Device::Cpu);
+        let on = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| pixels(&frame(&s, 12).0));
+        let (a, b) = (on(1), on(5));
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.n, b.n);
+            assert!((a.lum - b.lum).abs() <= 1e-5 * a.lum, "{} {}", a.lum, b.lum);
+        }
+        let mut t = s.clone();
+        t.quality.seed = 2;
+        assert!(pixels(&frame(&t, 12).0).iter().zip(&a).any(|(x, y)| x.lum != y.lum), "the seed has no effect");
+    }
+
+    #[test]
+    fn odd_sizes() {
+        for (w, h) in [(1, 1), (1, 40), (17, 3), (16, 16), (33, 17)] {
+            for projection in Projection::ALL {
+                let mut s = small(Settings::default(), Device::Cpu);
+                (s.quality.width, s.quality.height, s.quality.noise_threshold) = (w, h, 5.0);
+                s.camera.projection = *projection;
+                let (f, p) = frame(&s, 40);
+                assert!(counts(&f).iter().all(|n| (32..=40).contains(n)), "{w}x{h}");
+                assert!(p.pass.load(Ordering::Relaxed) >= 32);
+                assert!(f.snapshot().rgb.iter().all(|c| c.is_finite() && c.min_element() >= 0.0));
+            }
+        }
+    }
+
+    /// Settings from the edges of the sliders and beyond must give a finite picture, not a crash.
+    #[test]
+    fn extreme_settings() {
+        let edit: &[(&str, fn(&mut Settings))] = &[
+            ("no layers", |s| s.layers.clear()),
+            ("disabled layer", |s| s.layers[0].enabled = false),
+            ("four layers", |s| s.layers = [CloudKind::Cumulus, CloudKind::Cirrus, CloudKind::Stratus, CloudKind::Altocumulus].map(CloudLayer::of).to_vec()),
+            ("camera inside the cloud", |s| (s.camera.alt, s.camera.z) = (1900.0, 0.0)),
+            ("camera in space", |s| (s.camera.alt, s.camera.pitch) = (1e9, -90.0)),
+            ("straight up", |s| (s.camera.pitch, s.camera.z) = (90.0, 0.0)),
+            ("night", |s| s.sun.elevation = -90.0),
+            ("sun at the zenith", |s| s.sun.elevation = 90.0),
+            ("no sun", |s| s.sun.intensity = 0.0),
+            ("no air", |s| (s.atmosphere.rayleigh, s.atmosphere.haze, s.atmosphere.ozone) = (0.0, 0.0, 0.0)),
+            ("murk", |s| (s.atmosphere.haze, s.atmosphere.haze_g) = (1e9, 1.0)),
+            ("soot", |s| s.layers[0].absorption = 1.0),
+            ("dense", |s| (s.layers[0].lwc, s.layers[0].droplet) = (1e9, 0.0)),
+            ("no water", |s| s.layers[0].lwc = 0.0),
+            ("one bounce", |s| s.quality.max_bounces = 0),
+            ("exact only", |s| (s.quality.diffuse_order, s.quality.exact_orders) = (0, 1000)),
+            ("diffuse only", |s| (s.quality.diffuse_order, s.quality.exact_orders) = (1, 0)),
+            ("storm at sea", |s| { s.ground.kind = GroundKind::Ocean; s.ground.wind = 1e9; s.camera.pitch = -20.0 }),
+            ("still water", |s| { s.ground.kind = GroundKind::Ocean; s.ground.wind = 0.0; s.ground.waves = 0.0; s.camera.pitch = -20.0 }),
+            ("tiny cloud", |s| (s.layers[0].height, s.layers[0].width, s.layers[0].billow_size) = (0.0, 0.0, 0.0)),
+            ("tall narrow tile", |s| { s.layers[0] = CloudLayer { domain_km: 0.0, height: 1e9, ..CloudLayer::of(CloudKind::Stratus) } }),
+            ("full coverage", |s| { s.layers[0] = CloudLayer { coverage: 1.0, ..CloudLayer::of(CloudKind::CumulusField) } }),
+        ];
+        for (name, f) in edit {
+            let mut s = small(Settings::default(), Device::Cpu);
+            f(&mut s);
+            s.quality.clamp = 0.0;
+            s.quality.voxel_scale = 0.07;
+            s.sanitize();
+            let (film, _) = frame(&s, 4);
+            assert!(counts(&film).iter().all(|n| *n == 4), "{name}: lost samples");
+            let h = film.snapshot();
+            assert!(h.rgb.iter().all(|c| c.is_finite() && c.min_element() >= 0.0), "{name}");
+            assert!(crate::post::develop(&h, &s.post).iter().all(|c| c.is_finite()), "{name}");
+        }
+    }
+
+    /// Directions of the three projections: the center, the edges, right and up.
+    #[test]
+    fn projections() {
+        let ray = |projection, x: f32, y: f32| {
+            let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+            s.camera = Camera { projection, fov: 90.0, pitch: 0.0, ..Default::default() };
+            (s.quality.width, s.quality.height) = (200, 100);
+            Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap().camera_ray(x, y)
+        };
+        let near = |a: Option<Vec3>, b: Vec3| assert!((a.unwrap() - b.normalize()).length() < 1e-4, "{a:?} {b}");
+        for p in Projection::ALL {
+            near(ray(*p, 100.0, 50.0), Vec3::Z);
+        }
+        near(ray(Projection::Perspective, 200.0, 50.0), Vec3::new(1.0, 0.0, 1.0));
+        near(ray(Projection::Perspective, 100.0, 0.0), Vec3::new(0.0, 0.5, 1.0));
+        near(ray(Projection::Fisheye, 150.0, 50.0), Vec3::X);
+        near(ray(Projection::Fisheye, 100.0, 0.0), Vec3::Y);
+        assert!(ray(Projection::Fisheye, 1.0, 1.0).is_none());
+        near(ray(Projection::Panorama, 150.0, 50.0), Vec3::X);
+        near(ray(Projection::Panorama, 100.0, 0.0), Vec3::Y);
+        near(ray(Projection::Panorama, 0.0, 50.0), -Vec3::Z);
+    }
+
+    #[test]
+    fn camera_angles() {
+        let dir = |f: fn(&mut Camera)| {
+            let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+            s.camera = Camera { pitch: 0.0, ..Default::default() };
+            f(&mut s.camera);
+            Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap().basis
+        };
+        assert!((dir(|c| c.yaw = 90.0) * Vec3::Z - Vec3::X).length() < 1e-5, "yaw turns right");
+        assert!((dir(|c| c.pitch = 90.0) * Vec3::Z - Vec3::Y).length() < 1e-5, "pitch looks up");
+        assert!((dir(|c| c.roll = 90.0) * Vec3::Z - Vec3::Z).length() < 1e-5, "roll keeps the direction");
+    }
+
+    #[test]
+    fn transparent_background() {
+        let mut s = small(Settings::default(), Device::Cpu);
+        s.quality.transparent = true;
+        let h = frame(&s, 16).0.snapshot();
+        assert!(h.alpha.iter().all(|a| (0.0..=1.0).contains(a)));
+        assert!(h.alpha.iter().any(|a| *a == 0.0) && h.alpha.iter().any(|a| *a > 0.95));
+        assert!(h.alpha.iter().zip(&h.rgb).all(|(a, c)| *a > 0.0 || *c == Vec3::ZERO));
+        s.quality.transparent = false;
+        assert!(frame(&s, 2).0.snapshot().alpha.iter().all(|a| *a == 1.0));
+        // Outside of the fisheye circle there is no picture.
+        s.camera.projection = Projection::Fisheye;
+        assert_eq!(frame(&s, 2).0.snapshot().alpha[0], 0.0);
+    }
+
+    /// Physical sanity of the light: soot darkens a cloud, the shadow side is darker than the lit one,
+    /// a brighter sun scales everything.
+    #[test]
+    fn light_behaves() {
+        let mut s = small(Settings::default(), Device::Cpu);
+        s.quality.transparent = true;
+        s.quality.clamp = 0.0;
+        let m = mean(&frame(&s, 48).0.snapshot());
+        let mut t = s.clone();
+        t.sun.intensity = 3.0;
+        assert!((mean(&frame(&t, 48).0.snapshot()) / m - 3.0).abs() < 1e-3, "light is not linear");
+        t = s.clone();
+        t.layers[0].absorption = 0.05;
+        assert!(mean(&frame(&t, 48).0.snapshot()) < 0.7 * m, "soot does not darken");
+        t = s.clone();
+        t.sun.azimuth = 180.0;
+        let front = mean(&frame(&t, 48).0.snapshot());
+        t.sun.azimuth = 0.0;
+        assert!(front > 1.3 * mean(&frame(&t, 48).0.snapshot()), "the shadow side is too bright");
+    }
+
+    #[test]
+    fn noise_estimate_is_honest() {
+        // The reported variance of the mean against the scatter of independent renders.
+        let mut s = small(Settings::default(), Device::Cpu);
+        let runs: Vec<Hdr> = (0..12)
+            .map(|i| {
+                s.quality.seed = i + 1;
+                frame(&s, 32).0.snapshot()
+            })
+            .collect();
+        let (mut told, mut real) = (0.0f64, 0.0f64);
+        for i in 0..runs[0].rgb.len() {
+            let v: Vec<f64> = runs.iter().map(|h| lum(h.rgb[i]) as f64).collect();
+            let m = v.iter().sum::<f64>() / 12.0;
+            real += v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / 11.0;
+            told += runs.iter().map(|h| h.var[i] as f64).sum::<f64>() / 12.0;
+        }
+        assert!((0.6..1.7).contains(&(told / real)), "reported {told}, measured {real}");
+    }
+
+    #[test]
+    fn adaptive_sampling_stops_early_and_spares_clean_areas() {
+        let mut s = small(Settings::default(), Device::Cpu);
+        (s.quality.width, s.quality.height, s.quality.noise_threshold) = (96, 64, 6.0);
+        let (f, p) = frame(&s, 4000);
+        let n = counts(&f);
+        assert!(p.pass.load(Ordering::Relaxed) < 4000);
+        assert!(n.iter().all(|n| *n >= 32) && n.iter().max() > n.iter().min(), "{:?}", n.iter().max());
+        // Every sample that was reported is in the film.
+        assert_eq!(n.iter().map(|n| *n as u64).sum::<u64>(), p.cpu_samples.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn limits_end_the_render() {
+        let mut s = small(Settings::default(), Device::Cpu);
+        s.quality.time_limit_min = 0.5 / 60.0;
+        let t = Instant::now();
+        let (f, _) = frame(&s, u32::MAX / 2);
+        assert!((0.5..30.0).contains(&t.elapsed().as_secs_f32()) && counts(&f).iter().any(|n| *n > 0));
+        // Cancelled before the start.
+        let p = Progress::default();
+        let sc = Scene::build(&s, &mut Cache::default(), &p).unwrap();
+        let film = Film::new(40, 24);
+        p.cancel.store(true, Ordering::Relaxed);
+        render(&sc, &film, &p, 100);
+        assert!(counts(&film).iter().all(|n| *n == 0));
+        assert!(film.snapshot().rgb.iter().all(|c| *c == Vec3::ZERO));
+        assert!(Scene::build(&s, &mut Cache::default(), &p).is_none());
+    }
+
+    /// Moving the camera must not rebuild the clouds; changing a layer must.
+    #[test]
+    fn voxels_are_cached() {
+        let mut s = small(Settings::default(), Device::Cpu);
+        s.layers.push(CloudLayer { voxels: 256, ..CloudLayer::of(CloudKind::Cirrus) });
+        let (mut c, p) = (Cache::default(), Progress::default());
+        let a = Scene::build(&s, &mut c, &p).unwrap().vols;
+        s.camera.yaw = 50.0;
+        s.sun.elevation = 5.0;
+        let b = Scene::build(&s, &mut c, &p).unwrap().vols;
+        assert!(a.iter().zip(&b).all(|(a, b)| Arc::ptr_eq(a, b)));
+        s.layers[1].seed += 1;
+        let b = Scene::build(&s, &mut c, &p).unwrap().vols;
+        assert!(Arc::ptr_eq(&a[0], &b[0]) && !Arc::ptr_eq(&a[1], &b[1]));
+        s.quality.voxel_scale *= 2.0;
+        assert!(!Arc::ptr_eq(&a[0], &Scene::build(&s, &mut c, &p).unwrap().vols[0]));
+    }
+
+    /// A card that does not exist is not an error: the CPU renders the whole frame and says why.
+    #[test]
+    fn missing_gpu_falls_back_to_the_cpu() {
+        for device in [Device::Both, Device::Gpu] {
+            let mut s = small(Settings::default(), device);
+            s.quality.gpu = "no such card".into();
+            let (f, p) = frame(&s, 300);
+            assert!(counts(&f).iter().all(|n| *n == 300));
+            assert_eq!(p.gpu_samples.load(Ordering::Relaxed), 0);
+            let e = p.gpu_error.lock().unwrap().clone();
+            // With both devices a short render may end before the driver answers.
+            assert!(e.is_some() || device == Device::Both);
         }
     }
 }

@@ -303,6 +303,9 @@ pub struct Session {
     film_read: wgpu::Buffer,
     bind: wgpu::BindGroup,
     slots: u32,
+    /// Slots in use. Grows to `slots` on fast cards; on slow ones a small number keeps the end of a frame,
+    /// when the last paths are finished, short.
+    used: u32,
     info: Job,
     /// Ranges of samples (first pass, first sample in it, count) not yet started.
     ranges: VecDeque<[u32; 3]>,
@@ -444,8 +447,9 @@ impl Session {
         };
         Ok(Session {
             job, segs, film: film_buf, ctl, ctl_read, film_read, bind, slots, info,
+            used: slots.min(1 << 14),
             ranges: VecDeque::new(),
-            rate: slots,
+            rate: slots.min(1 << 14),
             alive: 0,
             read_at: Instant::now(),
             read_cost: 0.0,
@@ -480,7 +484,7 @@ impl Session {
             }
             let n = self.dispatch(have)?;
             done(n);
-            if self.read_at.elapsed().as_secs_f32() > (self.read_cost * 10.0).max(0.4) {
+            if self.read_at.elapsed().as_secs_f32() > (self.read_cost * 25.0).max(0.4) {
                 self.read_film(film)?;
             }
         }
@@ -511,13 +515,18 @@ impl Session {
             let mut c = e.begin_compute_pass(&Default::default());
             c.set_pipeline(&g.pipeline);
             c.set_bind_group(0, &self.bind, &[]);
-            c.dispatch_workgroups(self.slots / 64, 1, 1);
+            c.dispatch_workgroups(self.used / 64, 1, 1);
         }
         e.copy_buffer_to_buffer(&self.ctl, 0, &self.ctl_read, 0, 16);
         g.queue.submit([e.finish()]);
         let c: [u32; 4] = g.read(&self.ctl_read, 16, |b| bytemuck::pod_read_unaligned(b))?;
         let k = (DISPATCH / t.elapsed().as_secs_f32().max(1e-5)).clamp(0.5, 2.0);
         self.info.events = ((self.info.events as f32 * k).round() as u32).clamp(1, 256);
+        // Unused slots are zeros, that is, free.
+        if self.info.events >= 32 && self.used < self.slots {
+            self.used = (self.used * 2).min(self.slots);
+            self.info.events /= 2;
+        }
         let taken = c[0].min(total);
         self.alive = c[1];
         self.rate = taken.max((self.rate as f32 * 0.7) as u32);
@@ -555,5 +564,55 @@ impl Session {
         self.read_at = Instant::now();
         self.read_cost = t.elapsed().as_secs_f32();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+    use wgpu::naga;
+
+    /// Needs no GPU: the shader is valid and its structures have the same layout as ours.
+    #[test]
+    fn shader_is_valid_and_matches_the_structs() {
+        let src = include_str!("gpu.wgsl");
+        let m = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&m)
+            .unwrap();
+        let get = |name: &str| {
+            let t = m.types.iter().find(|t| t.1.name.as_deref() == Some(name)).unwrap().1;
+            let naga::TypeInner::Struct { members, span } = &t.inner else { panic!("{name}") };
+            let f = members.iter().map(|m| (m.name.clone().unwrap(), m.offset as usize)).collect::<Vec<_>>();
+            (f, *span as usize)
+        };
+        macro_rules! same {
+            ($t:ident: $($f:ident),*) => {{
+                let (f, span) = get(stringify!($t));
+                $(
+                    let at = f.iter().find(|x| x.0.trim_end_matches("_bg") == stringify!($f)).expect(stringify!($f)).1;
+                    assert_eq!(at, offset_of!($t, $f), "{}.{}", stringify!($t), stringify!($f));
+                )*
+                (f.len(), span)
+            }};
+        }
+        let v = same!(Vol: origin, voxel, dims, brick, index_at, maxd_at, detail_at, vox_at, detail_scale, detail_k, sigma,
+            albedo, phase, sigma_scale, repeats);
+        assert_eq!(v, (15, size_of::<Vol>()));
+        let v = same!(Job: ranges, total, events, seed, run, w, h, per_pass, tiles_x);
+        assert_eq!(v, (9, size_of::<Job>()));
+        same!(Params: cam_x, fov_k, cam_y, max_dist, cam_z, projection, pos, clamp_at, ray, mie_s, ozone, mie_e, sun_dir,
+            sun_cos, sun_e, sun_r, ground, ms_gain, water, wind, mie_h, mie_g, variation, waves, exact_orders,
+            diffuse_order, max_bounces, steps, god_rays, transparent, show_disk, ocean, trans_at, ms_at, env_at, nvol);
+        // The volumes follow the parameters directly.
+        assert_eq!(get("Params").0.last().unwrap(), &("vols".to_string(), size_of::<Params>()));
+        assert_eq!(get("Slot").1 as u64, SLOT);
+    }
+
+    #[test]
+    fn unknown_card_is_an_error() {
+        let e = open("no such card").err().unwrap();
+        assert!(e.contains("no such card"), "{e}");
     }
 }

@@ -130,4 +130,47 @@ mod tests {
             assert!((s - mean).abs() < 5e-3, "mean {s} vs {mean}");
         }
     }
+
+    /// Replacing the phase function at high orders must keep the diffusion of light: σ(1-g) is the same.
+    #[test]
+    fn similarity_relation_holds() {
+        for d in [5.0, 12.0, 20.0, 50.0] {
+            let p = Phase::mie(d);
+            let g = |p: &Phase| {
+                let mut r = Rng::new(5, 5);
+                (0..600_000).map(|_| p.sample(Vec3::Y, &mut r).y as f64).sum::<f64>() / 6e5
+            };
+            let exact = 1.0 - g(&p);
+            for q in [p.reduced(), p.diffuse()] {
+                let e = q.sigma_scale as f64 * (1.0 - g(&q));
+                assert!(q.sigma_scale > 0.0 && q.sigma_scale < 1.0);
+                assert!((e / exact - 1.0).abs() < 0.03, "{d} µm: {e} vs {exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn around_keeps_the_angle() {
+        let mut r = Rng::new(1, 1);
+        for i in 0..2000 {
+            let d = match i {
+                0 => Vec3::Z,
+                1 => -Vec3::Z,
+                2 => Vec3::Y,
+                _ => Vec3::new(r.gauss(), r.gauss(), r.gauss()).normalize(),
+            };
+            let u = r.range(-1.0, 1.0);
+            let v = around(d, u, r.range(0.0, TAU));
+            assert!((v.length() - 1.0).abs() < 1e-5 && (v.dot(d) - u).abs() < 1e-3, "{d} {u}");
+        }
+    }
+
+    #[test]
+    fn larger_droplets_scatter_more_forward() {
+        let f = [5.0, 10.0, 20.0, 50.0].map(|d| Phase::mie(d).eval(1.0));
+        assert!(f.windows(2).all(|w| w[0] < w[1]), "{f:?}");
+        // Outside of the fitted range the nearest valid diameter is used.
+        assert_eq!(Phase::mie(0.0).eval(0.3), Phase::mie(5.0).eval(0.3));
+        assert_eq!(Phase::mie(1e6).eval(0.3), Phase::mie(50.0).eval(0.3));
+    }
 }

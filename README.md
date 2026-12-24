@@ -27,7 +27,7 @@ together with their settings (JSON): open that file to repeat or refine the fram
 | "Render on" | Command line | |
 |---|---|---|
 | CPU + GPU (default) | `--device both` | all cores and the graphics card share the samples |
-| CPU only | `--device cpu` | the result is exactly repeatable for the same seed |
+| CPU only | `--device cpu` | the same seed gives the same picture |
 | GPU only | `--device gpu` | the CPU stays free for other work |
 
 - Any card with a Vulkan driver works (NVIDIA, AMD, Intel); on macOS it is Metal. No CUDA is needed.
@@ -35,6 +35,14 @@ together with their settings (JSON): open that file to repeat or refine the fram
   frame alone. The status bar tells why, and shows how the work was divided.
 - With several cards, choose one with "Graphics card" or `--gpu NAME`; `--gpus` lists them.
 - The voxel grid is built on the CPU.
+
+To compare devices, turn the noise threshold off, so that every run does the same work, and take a frame that
+needs at least a minute. The last lines give the time, the speed and the share of each device. The first run
+after installation includes compiling the shader in the driver, so repeat it.
+
+    CloudRenderCli --preset cumulus --size 1280x720 --spp 128 --noise 0 --device cpu
+    CloudRenderCli --preset cumulus --size 1280x720 --spp 128 --noise 0 --device gpu
+    CloudRenderCli --preset cumulus --size 1280x720 --spp 128 --noise 0 --device both
 
 Both run the same algorithm: `src/gpu.wgsl` is a port of the Rust code. Threads and the card take small pieces
 from one queue, so neither waits for the other, and `cargo test` checks that they converge to the same image
@@ -46,7 +54,7 @@ English, 简体中文, 日本語, Русский, Español, Deutsch, Português,
 The choice is at the top of the settings panel and is remembered. The command line is English only.
 
 Translations are in `locales/*.json`; the English text is the key. To add a language, create a JSON file
-and add a line to `LANGS` in `src/i18n.rs`. `cargo test --lib` checks that all translations are complete.
+and add a line to `LANGS` in `src/i18n.rs`. `cargo test i18n` checks that all translations are complete.
 
 ## How it works
 
@@ -71,9 +79,11 @@ so there are no rainbows, glories or halos.
 You need Rust ([rustup.rs](https://rustup.rs)).
 
     cargo build --release        # on Windows or Linux; output in target/release
-    cargo test --release --lib -- --test-threads=1
+    cargo test --release -- --test-threads=1
 
-The GPU tests need Vulkan; a software driver (Mesa lavapipe) is enough, and without one they are skipped.
+The tests cover the parts one by one (noise, phase function, atmosphere, cloud shapes, voxels, development,
+file formats, settings, translations), whole renders with ordinary and extreme settings, and the command-line
+program. The GPU test needs Vulkan; a software driver (Mesa lavapipe) is enough, and without one it is skipped.
 With little memory (2 GB), add `-j1`.
 
 Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/release`):
@@ -82,7 +92,7 @@ Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/
     rustup target add x86_64-pc-windows-gnu
     cargo zigbuild --release --target x86_64-pc-windows-gnu
 
-Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.2.0` publishes a release
+Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.3.0` publishes a release
 with the Windows build.
 
 ## Fonts

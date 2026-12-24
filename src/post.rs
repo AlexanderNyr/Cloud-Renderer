@@ -241,11 +241,30 @@ fn encode(x: f32) -> f32 {
 pub const FORMATS: &[(&str, &str)] =
     &[("png", "PNG 16-bit"), ("jpg", "JPEG"), ("tiff", "TIFF 16-bit"), ("exr", "Linear HDR OpenEXR"), ("hdr", "Radiance HDR")];
 
+/// Color of a transparent frame without the 0 background it was accumulated over, so that edges do not darken.
+pub fn straight(h: &Hdr) -> Hdr {
+    Hdr { rgb: h.rgb.iter().zip(&h.alpha).map(|(c, a)| *c / a.max(1e-3)).collect(), ..h.clone() }
+}
+
+/// Whether `save` can write this file: a known extension and an existing folder. Asked before a long render.
+pub fn check_path(path: &Path) -> Result<(), String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "exr" | "hdr") {
+        return Err(format!("unknown format \"{ext}\" (available: png, jpg, tiff, exr, hdr)"));
+    }
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() && !d.is_dir() => Err(format!("no such folder: {}", d.display())),
+        _ if path.is_dir() => Err(format!("{} is a folder", path.display())),
+        _ => Ok(()),
+    }
+}
+
 /// The format follows the extension; EXR/HDR hold the original linear radiance without grading.
 pub fn save(h: &Hdr, p: &Post, transparent: bool, path: &Path) -> Result<(), String> {
     let (w, hh) = (h.w as u32, h.h as u32);
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let err = |e: image::ImageError| e.to_string();
+    check_path(path)?;
     match ext.as_str() {
         "exr" => {
             let d = h.rgb.iter().zip(&h.alpha).flat_map(|(c, a)| [c.x, c.y, c.z, *a]).collect();
@@ -258,11 +277,10 @@ pub fn save(h: &Hdr, p: &Post, transparent: bool, path: &Path) -> Result<(), Str
             i.save(path).map_err(err)
         }
         "png" | "tif" | "tiff" | "jpg" | "jpeg" => {
-            let c = develop(h, p);
             if ext.starts_with('j') {
                 // Dithering against 8-bit banding in the sky.
                 let mut rng = Rng::new(9, 9);
-                let d = c.iter().flat_map(|c| c.to_array()).map(|v| (v * 255.0 + rng.f()).min(255.0) as u8).collect();
+                let d = develop(h, p).iter().flat_map(|c| c.to_array()).map(|v| (v * 255.0 + rng.f()).min(255.0) as u8).collect();
                 let i: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(w, hh, d).unwrap();
                 let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
                 let e = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 96);
@@ -270,20 +288,183 @@ pub fn save(h: &Hdr, p: &Post, transparent: bool, path: &Path) -> Result<(), Str
             }
             let q = |v: f32| (v * 65535.0 + 0.5) as u16;
             if transparent {
-                // Color was accumulated over a 0 background: divide by alpha so that edges do not darken.
-                let un = Hdr {
-                    rgb: h.rgb.iter().zip(&h.alpha).map(|(c, a)| *c / a.max(1e-3)).collect(),
-                    ..h.clone()
-                };
-                let c = develop(&un, p);
+                let c = develop(&straight(h), p);
                 let d = c.iter().zip(&h.alpha).flat_map(|(c, a)| [q(c.x), q(c.y), q(c.z), q(a.min(1.0))]).collect();
                 let i: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::from_raw(w, hh, d).unwrap();
                 return i.save(path).map_err(err);
             }
-            let d = c.iter().flat_map(|c| [q(c.x), q(c.y), q(c.z)]).collect();
+            let d = develop(h, p).iter().flat_map(|c| [q(c.x), q(c.y), q(c.z)]).collect();
             let i: ImageBuffer<Rgb<u16>, Vec<u16>> = ImageBuffer::from_raw(w, hh, d).unwrap();
             i.save(path).map_err(err)
         }
-        _ => Err(format!("unknown format \"{ext}\" (available: png, jpg, tiff, exr, hdr)")),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> Vec3) -> Hdr {
+        let rgb: Vec<Vec3> = (0..w * h).map(|i| f(i % w, i / w)).collect();
+        Hdr { w, h, alpha: vec![1.0; w * h], var: vec![0.0; w * h], rgb }
+    }
+    fn plain() -> Post {
+        Post { auto_exposure: false, bloom: 0.0, contrast: 1.0, saturation: 1.0, tonemap: ToneMap::Linear, ..Default::default() }
+    }
+
+    #[test]
+    fn tone_curves_are_monotonic_and_bounded() {
+        for &tonemap in ToneMap::ALL {
+            let h = image(200, 1, |x, _| Vec3::splat(1e-4 * 1.08f32.powi(x as i32)));
+            let v = develop(&h, &Post { tonemap, ..plain() });
+            assert!(v.iter().all(|c| c.is_finite() && c.min_element() >= 0.0 && c.max_element() <= 1.0), "{tonemap:?}");
+            assert!(v.windows(2).all(|w| w[1].y >= w[0].y - 1e-3), "{tonemap:?} is not monotonic");
+            assert!(v[0].y < 0.1 && v[199].y > 0.9, "{tonemap:?}: {} {}", v[0], v[199]);
+            // Gray stays gray.
+            assert!(v.iter().all(|c| c.max_element() - c.min_element() < 0.02), "{tonemap:?} is tinted");
+        }
+    }
+
+    #[test]
+    fn extreme_radiance_does_not_break_the_picture() {
+        let h = image(16, 16, |x, y| Vec3::splat(if (x + y) % 3 == 0 { 1e9 } else if x == 1 { 1e-30 } else { 0.0 }));
+        for &tonemap in ToneMap::ALL {
+            for auto_exposure in [false, true] {
+                let p = Post { tonemap, auto_exposure, grain: 1.0, vignette: 1.0, denoise: 1.0, ..Default::default() };
+                let v = develop(&denoise(&h, 1.0), &p);
+                assert!(v.iter().all(|c| c.is_finite() && c.min_element() >= 0.0 && c.max_element() <= 1.0), "{tonemap:?}");
+            }
+        }
+        assert!(develop(&image(9, 9, |_, _| Vec3::ZERO), &Post::default()).iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn exposure_follows_the_scene() {
+        let p = Post { auto_exposure: true, ..plain() };
+        let h = image(32, 32, |x, _| Vec3::splat(0.1 + x as f32 * 0.02));
+        let bright = image(32, 32, |x, _| Vec3::splat(8.0 * (0.1 + x as f32 * 0.02)));
+        assert!((exposure(&h, &p) / exposure(&bright, &p) - 8.0).abs() < 1e-3);
+        assert!((exposure(&h, &Post { ev: 2.0, ..p.clone() }) / exposure(&h, &p) - 4.0).abs() < 1e-4);
+        // A transparent background does not count.
+        let mut t = h.clone();
+        t.rgb.extend(vec![Vec3::splat(1e6); 32]);
+        t.alpha.extend(vec![0.0; 32]);
+        t.var.extend(vec![0.0; 32]);
+        assert_eq!(exposure(&t, &p), exposure(&h, &p));
+    }
+
+    #[test]
+    fn denoising_removes_noise_and_keeps_edges() {
+        let mut r = Rng::new(1, 1);
+        let noise: Vec<f32> = (0..64 * 48).map(|_| 0.1 * r.gauss()).collect();
+        let clean = |x: usize| if x < 32 { 1.0 } else { 3.0 };
+        let mut h = image(64, 48, |x, y| Vec3::splat(clean(x) + noise[y * 64 + x]));
+        h.var = vec![0.01; h.rgb.len()];
+        let err = |h: &Hdr| (h.rgb.iter().enumerate().map(|(i, c)| (c.y - clean(i % 64)).powi(2)).sum::<f32>() / h.rgb.len() as f32).sqrt();
+        let d = denoise(&h, 1.0);
+        assert!(err(&d) < 0.4 * err(&h), "{} -> {}", err(&h), err(&d));
+        assert!(d.rgb[20 * 64 + 31].y < 1.3 && d.rgb[20 * 64 + 32].y > 2.7, "blurred edge");
+        assert_eq!(denoise(&h, 0.0).rgb, h.rgb);
+        // A frame without noise is not touched, and tiny frames are accepted.
+        let flat = image(20, 20, |x, y| Vec3::new(1.0, 2.0, (x * y) as f32 * 0.01));
+        assert!(denoise(&flat, 1.0).rgb.iter().zip(&flat.rgb).all(|(a, b)| (*a - *b).abs().max_element() < 1e-3));
+        for (w, hh) in [(1, 1), (3, 40), (40, 1)] {
+            assert_eq!(denoise(&image(w, hh, |_, _| Vec3::ONE), 1.0).rgb.len(), w * hh);
+        }
+    }
+
+    #[test]
+    fn single_firefly_is_removed() {
+        let mut h = image(20, 20, |_, _| Vec3::ONE);
+        h.rgb[210] = Vec3::splat(500.0);
+        h.var = vec![1e-4; 400];
+        h.var[210] = 250_000.0;
+        assert!(denoise(&h, 0.5).rgb[210].y < 2.0);
+    }
+
+    #[test]
+    fn bloom_spreads_light_without_creating_it() {
+        let total = |c: &[Vec3]| c.iter().map(|c| c.y).sum::<f32>();
+        for (w, h, radius) in [(65, 65, 2.0), (64, 48, 10.0), (200, 30, 6.0)] {
+            let mut c = image(w, h, |x, y| if (x, y) == (w / 2, h / 2) { Vec3::splat(100.0) } else { Vec3::ZERO }).rgb;
+            bloom(&mut c, w, h, 0.3, radius);
+            assert!((total(&c) / 100.0 - 1.0).abs() < 0.15, "{}", total(&c));
+            assert!(c[h / 2 * w + w / 2 + 3].y > 0.0 && c[h / 2 * w + w / 2].y < 100.0);
+        }
+        for (w, h) in [(1, 1), (1, 30), (7, 2)] {
+            let mut c = vec![Vec3::ONE; w * h];
+            bloom(&mut c, w, h, 0.5, 10.0);
+            assert!(c.iter().all(|c| (c.y - 1.0).abs() < 1e-3), "a flat image must stay flat: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn color_controls() {
+        let h = image(1, 1, |_, _| Vec3::splat(0.3));
+        let v = |p: Post| develop(&h, &p)[0];
+        let warm = v(Post { temperature: 0.5, ..plain() });
+        assert!(warm.x > warm.z);
+        let green = v(Post { tint: -0.5, ..plain() });
+        assert!(green.y > green.x);
+        let red = image(1, 1, |_, _| Vec3::new(0.5, 0.1, 0.1));
+        let gray = develop(&red, &Post { saturation: 0.0, ..plain() })[0];
+        assert!((gray.x - gray.z).abs() < 1e-5);
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cloud_render_unit_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(name)
+    }
+
+    #[test]
+    fn every_format_can_be_read_back() {
+        let h = image(23, 11, |x, y| Vec3::new(x as f32 * 0.04, y as f32 * 0.08, 0.2));
+        let p = plain();
+        let want = develop(&h, &p);
+        for (ext, _) in FORMATS.iter().chain(&[("jpeg", ""), ("tif", ""), ("PNG", "")]) {
+            let f = temp(&format!("a.{ext}"));
+            save(&h, &p, false, &f).unwrap();
+            let i = image::open(&f).unwrap();
+            assert_eq!((i.width(), i.height()), (23, 11), "{ext}");
+            let linear = matches!(*ext, "exr" | "hdr");
+            for (k, px) in i.to_rgb32f().pixels().enumerate() {
+                let (a, b) = (Vec3::from(px.0), if linear { h.rgb[k] } else { want[k] });
+                let tol = match *ext { "exr" => 1e-6, "hdr" => 0.01, "jpg" | "jpeg" => 0.06, _ => 1e-4 };
+                assert!((a - b).abs().max_element() < tol, "{ext}: {a} vs {b}");
+            }
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+
+    /// The edge of a cloud on a transparent background has the color of the cloud, not of the black behind it.
+    #[test]
+    fn transparent_edges_do_not_darken() {
+        let mut h = image(10, 1, |x, _| Vec3::splat(0.5 * x as f32 / 9.0));
+        h.alpha = (0..10).map(|x| x as f32 / 9.0).collect();
+        let f = temp("alpha.png");
+        save(&h, &plain(), true, &f).unwrap();
+        let i = image::open(&f).unwrap().to_rgba32f();
+        assert_eq!(i.get_pixel(0, 0).0[3], 0.0);
+        for x in 1..10 {
+            let (a, b) = (i.get_pixel(x, 0).0, i.get_pixel(9, 0).0);
+            assert!((a[0] - b[0]).abs() < 1e-3, "{x}: {a:?} vs {b:?}");
+            assert!((a[3] - x as f32 / 9.0).abs() < 1e-3);
+        }
+        std::fs::remove_file(f).unwrap();
+    }
+
+    #[test]
+    fn bad_paths_are_reported() {
+        let h = image(2, 2, |_, _| Vec3::ONE);
+        for name in ["a.bmp", "a", "a.", "no/such/folder/a.png"] {
+            assert!(check_path(&temp(name)).is_err(), "{name}");
+            assert!(save(&h, &plain(), false, &temp(name)).is_err(), "{name}");
+        }
+        for name in ["a.png", "b.JPG", "c.tiff", "d.v2.exr"] {
+            assert_eq!(check_path(&temp(name)), Ok(()));
+        }
+        assert_eq!(check_path(Path::new("cloud.png")), Ok(()));
     }
 }

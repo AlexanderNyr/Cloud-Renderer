@@ -137,3 +137,60 @@ pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    fn points(n: usize) -> impl Iterator<Item = Vec3> {
+        let mut r = Rng::new(11, 3);
+        (0..n).map(move |_| Vec3::new(r.range(-900.0, 900.0), r.range(-500.0, 500.0), r.range(-900.0, 900.0)))
+    }
+
+    /// Repeating layers must have no seams.
+    #[test]
+    fn periodic_in_x_and_z() {
+        let f = Field { dom: (512.0, 768.0), seed: 5 };
+        for p in points(500) {
+            for d in [Vec3::X * 512.0, Vec3::Z * 768.0, Vec3::new(-1024.0, 0.0, 768.0)] {
+                for g in [
+                    |f: &Field, p| f.fbm(p, 70.0, 3, 1),
+                    |f: &Field, p| f.billow(p, 45.0, 2),
+                    |f: &Field, p| f.worley2(p, 90.0, 60.0, 3),
+                ] {
+                    assert!((g(&f, p) - g(&f, p + d)).abs() < 3e-3, "{p} + {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stays_in_range_and_is_continuous() {
+        let f = Field { dom: (1000.0, 1000.0), seed: 1 };
+        let mut spread = (f32::MAX, f32::MIN);
+        for p in points(5000) {
+            let v = f.perlin(p, 80.0, 1);
+            spread = (spread.0.min(v), spread.1.max(v));
+            assert!(v.abs() <= 1.1);
+            assert!((0.0..=1.0).contains(&f.billow(p, 80.0, 1)));
+            let e = Vec3::splat(0.01);
+            assert!((v - f.perlin(p + e, 80.0, 1)).abs() < 2e-3);
+            assert!((f.billow(p, 80.0, 1) - f.billow(p + e, 80.0, 1)).abs() < 2e-3);
+        }
+        assert!(spread.0 < -0.5 && spread.1 > 0.5, "flat noise {spread:?}");
+    }
+
+    #[test]
+    fn cells_larger_than_the_domain_do_not_divide_by_zero() {
+        let f = Field { dom: (10.0, 10.0), seed: 1 };
+        assert!(points(100).all(|p| f.fbm(p, 1e5, 4, 1).is_finite() && f.billow(p, 1e5, 1).is_finite()));
+    }
+
+    #[test]
+    fn smoothstep_and_lerp() {
+        assert_eq!([smoothstep(1.0, 3.0, 0.0), smoothstep(1.0, 3.0, 2.0), smoothstep(1.0, 3.0, 9.0)], [0.0, 0.5, 1.0]);
+        assert_eq!(smoothstep(1.0, 0.0, 0.25), 1.0 - smoothstep(0.0, 1.0, 0.25));
+        assert_eq!(lerp(2.0, 6.0, 0.25), 3.0);
+    }
+}
