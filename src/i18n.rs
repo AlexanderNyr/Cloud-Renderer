@@ -60,12 +60,16 @@ pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
     out
 }
 
-fn file() -> Option<PathBuf> {
+/// Folder for what the program remembers between starts.
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("APPDATA") {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
     };
-    Some(base.join("cloud-renderer").join("language"))
+    Some(base.join("cloud-renderer"))
+}
+fn file() -> Option<PathBuf> {
+    Some(config_dir()?.join("language"))
 }
 
 /// Restores the language chosen last time.

@@ -148,7 +148,7 @@ fn density(vi: u32, b: u32, cell: vec3<i32>, p: vec3<f32>) -> f32 {
     let d = mix(v.x, v.y, f.x) * (1.0 / 255.0);
     let k = P.vols[vi].detail_k;
     if k == 0.0 || d >= 0.95 { return d; }
-    let w = vec3<u32>(vec3<i32>(floor(p * P.vols[vi].detail_scale)) & vec3(63));
+    let w = vec3<u32>(vec3<i32>(floor((p - P.vols[vi].origin) * P.vols[vi].detail_scale)) & vec3(63));
     let j = (w.y * 64u + w.z) * 64u + w.x;
     let n = f32((heap[P.vols[vi].detail_at + (j >> 2u)] >> ((j & 3u) * 8u)) & 255u) * (1.0 / 255.0);
     let e = n * k * (1.0 - d);

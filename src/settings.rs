@@ -276,6 +276,45 @@ impl Default for Post {
     }
 }
 
+/// A point of the camera path in a video.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Key {
+    pub camera: Camera,
+    pub sun_elevation: f32,
+    pub sun_azimuth: f32,
+}
+
+/// How the picture moves in a video.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Animation {
+    pub seconds: f32,
+    pub fps: u32,
+    /// The camera and the Sun pass through these views at equal intervals. Fewer than two: they stand still.
+    pub keys: Vec<Key>,
+    /// Flight around the cloud during the video, degrees.
+    pub orbit: f32,
+    /// Change of the height of the Sun during the video, degrees.
+    pub sun_move: f32,
+    /// Speed of the clouds, m per second of the video, and the direction they move in.
+    pub drift: f32,
+    pub drift_dir: f32,
+    /// Ray marching instead of path tracing.
+    pub fast: bool,
+    /// Passes per frame of the fast render.
+    pub passes: u32,
+    pub keep_frames: bool,
+}
+impl Default for Animation {
+    fn default() -> Self {
+        Animation {
+            seconds: 10.0, fps: 24, keys: vec![], orbit: 0.0, sun_move: 0.0, drift: 0.0, drift_dir: 90.0,
+            fast: true, passes: 8, keep_frames: false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -286,6 +325,7 @@ pub struct Settings {
     pub camera: Camera,
     pub quality: Quality,
     pub post: Post,
+    pub animation: Animation,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -297,6 +337,7 @@ impl Default for Settings {
             camera: Default::default(),
             quality: Default::default(),
             post: Default::default(),
+            animation: Default::default(),
         }
     }
 }
@@ -311,6 +352,68 @@ pub const QUALITY_PRESETS: &[(&str, u32, u32, f32)] = &[
 ];
 
 impl Settings {
+    /// Number of frames in the video.
+    pub fn frames(&self) -> u32 {
+        ((self.animation.seconds * self.animation.fps as f32).round() as u32).max(1)
+    }
+
+    /// The scene at a moment of the video, 0..1, and how far the clouds have moved (X, Z), m.
+    pub fn at(&self, u: f32) -> (Settings, [f32; 2]) {
+        let mut s = self.clone();
+        let a = &self.animation;
+        let n = a.keys.len();
+        if n == 1 {
+            s.camera = a.keys[0].camera.clone();
+        }
+        if n > 1 {
+            let x = u.clamp(0.0, 1.0) * (n - 1) as f32;
+            let i = (x as usize).min(n - 2);
+            let f = x - i as f32;
+            // A smooth curve through the points (Catmull-Rom); at the ends the camera starts and stops gently.
+            let k = [i.saturating_sub(1), i, i + 1, (i + 2).min(n - 1)];
+            let mix = |g: &dyn Fn(&Key) -> f32, turn: bool| {
+                let mut v = k.map(|j| g(&a.keys[j]));
+                if turn {
+                    // The shorter way around.
+                    for j in 1..4 {
+                        v[j] = v[j - 1] + (v[j] - v[j - 1] + 180.0).rem_euclid(360.0) - 180.0;
+                    }
+                }
+                let (m0, m1) = (0.5 * (v[2] - v[0]), 0.5 * (v[3] - v[1]));
+                let (f2, f3) = (f * f, f * f * f);
+                (2.0 * f3 - 3.0 * f2 + 1.0) * v[1] + (f3 - 2.0 * f2 + f) * m0 + (3.0 * f2 - 2.0 * f3) * v[2] + (f3 - f2) * m1
+            };
+            s.camera = Camera {
+                x: mix(&|k| k.camera.x, false),
+                alt: mix(&|k| k.camera.alt, false),
+                z: mix(&|k| k.camera.z, false),
+                yaw: mix(&|k| k.camera.yaw, true),
+                pitch: mix(&|k| k.camera.pitch, false),
+                roll: mix(&|k| k.camera.roll, true),
+                fov: mix(&|k| k.camera.fov, false),
+                projection: a.keys[0].camera.projection,
+            };
+            s.sun.elevation = mix(&|k| k.sun_elevation, false);
+            s.sun.azimuth = mix(&|k| k.sun_azimuth, true);
+        }
+        s.sun.elevation += a.sun_move * u;
+        if a.orbit != 0.0 {
+            let c = &mut s.camera;
+            let hero = self.layers.iter().find(|l| l.enabled && matches!(l.kind, CloudKind::Cumulus | CloudKind::Cumulonimbus));
+            let (yc, ys) = (c.yaw.to_radians().cos(), c.yaw.to_radians().sin());
+            // Around the cloud, or around a point ahead where there is no single one.
+            let (px, pz) = hero.map_or((c.x + ys * 4000.0, c.z + yc * 4000.0), |l| (l.pos_x, l.pos_z));
+            let (sn, cs) = (a.orbit * u).to_radians().sin_cos();
+            let (x, z) = (c.x - px, c.z - pz);
+            (c.x, c.z) = (px + x * cs + z * sn, pz - x * sn + z * cs);
+            c.yaw += a.orbit * u;
+        }
+        s.sanitize();
+        let way = a.drift * a.seconds * u;
+        let (dx, dz) = a.drift_dir.to_radians().sin_cos();
+        (s, [way * dx, way * dz])
+    }
+
     /// Reads JSON written by the program or by hand. Missing fields get their defaults, impossible values are
     /// brought into range.
     pub fn parse(text: &str) -> Result<Settings, String> {
@@ -405,6 +508,22 @@ impl Settings {
         lim(&mut p.vignette, 0.0, 1.0);
         lim(&mut p.grain, 0.0, 10.0);
         lim(&mut p.denoise, 0.0, 10.0);
+        let a = &mut self.animation;
+        lim(&mut a.seconds, 0.04, 36_000.0);
+        a.fps = a.fps.clamp(1, 240);
+        a.keys.truncate(1000);
+        for k in &mut a.keys {
+            let mut s = Settings { camera: k.camera.clone(), ..Default::default() };
+            (s.sun.elevation, s.sun.azimuth) = (k.sun_elevation, k.sun_azimuth);
+            s.sanitize();
+            *k = Key { camera: s.camera, sun_elevation: s.sun.elevation, sun_azimuth: s.sun.azimuth };
+        }
+        let a = &mut self.animation;
+        lim(&mut a.orbit, -36_000.0, 36_000.0);
+        lim(&mut a.sun_move, -180.0, 180.0);
+        lim(&mut a.drift, 0.0, 1e5);
+        lim(&mut a.drift_dir, -3600.0, 3600.0);
+        a.passes = a.passes.clamp(1, 1024);
     }
 }
 
@@ -571,6 +690,32 @@ mod tests {
         n.post.ev = f32::INFINITY;
         n.sanitize();
         assert!(n.camera.yaw.is_finite() && n.post.ev == 30.0 && n == n.clone());
+    }
+
+    #[test]
+    fn camera_path() {
+        let mut s = Settings::default();
+        assert_eq!(s.at(0.7), (s.clone(), [0.0, 0.0]));
+        assert_eq!(s.frames(), 240);
+        let key = |x: f32, yaw: f32, sun: f32| Key { camera: Camera { x, yaw, ..Default::default() }, sun_elevation: sun, sun_azimuth: 0.0 };
+        s.animation.keys = vec![key(0.0, 170.0, 10.0), key(100.0, -170.0, 20.0), key(500.0, -150.0, 5.0)];
+        let at = |u: f32| s.at(u).0;
+        assert!((at(0.0).camera.x, at(0.0).camera.yaw, at(0.0).sun.elevation) == (0.0, 170.0, 10.0));
+        assert!((at(0.5).camera.x - 100.0).abs() < 1e-3 && (at(1.0).camera.x - 500.0).abs() < 1e-3);
+        // Through 180 degrees, not all the way back.
+        assert!((0..=50).all(|i| (165.0..195.0).contains(&at(i as f32 / 100.0).camera.yaw)));
+        // No jumps.
+        assert!((0..200).all(|i| (at((i + 1) as f32 / 200.0).camera.x - at(i as f32 / 200.0).camera.x).abs() < 8.0));
+    }
+
+    #[test]
+    fn orbit_and_wind() {
+        let mut s = Settings::default();
+        (s.animation.orbit, s.animation.drift, s.animation.drift_dir) = (90.0, 20.0, 90.0);
+        let (c, d) = (s.at(1.0).0.camera, s.at(0.5).1);
+        // A quarter of a circle; the cloud stays in the middle of the picture.
+        assert!((c.x + 4300.0).abs() < 1.0 && c.z.abs() < 1.0 && (c.yaw - 90.0).abs() < 1e-3, "{c:?}");
+        assert!((d[0] - 100.0).abs() < 1e-3 && d[1].abs() < 1e-3);
     }
 
     #[test]

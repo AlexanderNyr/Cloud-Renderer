@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Program window: settings on the left, frame on the right. Rendering runs in a separate thread.
-use cloud_render::{gpu, post, render::*, settings::*};
+use cloud_render::{flight::*, gpu, post, render::*, settings::*, video};
 use cloud_render::i18n::{self, tr, trf};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -33,7 +33,26 @@ struct Developed {
     took: Duration,
 }
 
+/// A video being made.
+struct Movie {
+    state: Arc<video::State>,
+    done: Arc<Mutex<Option<Result<bool, String>>>>,
+    path: PathBuf,
+    start: Instant,
+}
+
 struct App {
+    flight: Option<Flight>,
+    /// Size of the picture area, pixels.
+    place: [usize; 2],
+    /// The realtime picture on the screen, without its pixels.
+    shot: Option<Shot>,
+    /// Flight speed, m/s.
+    speed: f32,
+    moved: Instant,
+    /// Start of the playback of the camera path.
+    play: Option<Instant>,
+    film: Option<Movie>,
     s: Settings,
     job: Option<Job>,
     next_id: u64,
@@ -73,6 +92,13 @@ impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         App {
+            flight: None,
+            place: [960, 540],
+            shot: None,
+            speed: 300.0,
+            moved: Instant::now(),
+            play: None,
+            film: None,
             s: Settings::default(),
             job: None,
             next_id: 1,
@@ -113,6 +139,7 @@ impl App {
     }
 
     fn start(&mut self, preview: bool, ctx: &egui::Context) {
+        self.leave_realtime();
         if let Some(j) = &self.job {
             // The old frame is replaced: no need to finish its paths.
             j.prog.discard.store(true, Relaxed);
@@ -147,6 +174,197 @@ impl App {
         self.msg.0.clear();
         let target = self.job.as_ref().unwrap().settings.quality.spp.max(1);
         self.spawn(target, ctx);
+    }
+
+    fn enter_realtime(&mut self, ctx: &egui::Context) {
+        if let Some(j) = &self.job {
+            j.prog.discard.store(true, Relaxed);
+        }
+        self.stop();
+        if self.flight.is_none() {
+            let ctx = ctx.clone();
+            self.flight = Some(Flight::start(self.cache.clone(), threads(self.s.quality.threads), move || ctx.request_repaint()));
+        }
+        self.moved = Instant::now();
+        self.msg.0.clear();
+    }
+
+    /// The preview comes back by itself.
+    fn leave_realtime(&mut self) {
+        if self.flight.take().is_some() {
+            self.previewed = None;
+        }
+        self.play = None;
+        self.shot = None;
+    }
+
+    /// Flight with the keyboard, and the newest picture.
+    fn realtime(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.flight else { return };
+        if let Some(e) = f.failed() {
+            self.leave_realtime();
+            self.msg = (trf("Render error: {}", &[&e]), true);
+            return;
+        }
+        if let Some(mut s) = f.take() {
+            let img = egui::ColorImage::from_rgb([s.w, s.h], &std::mem::take(&mut s.rgb));
+            self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
+            self.shown = None;
+            self.shot = Some(s);
+        }
+        let dt = self.moved.elapsed().as_secs_f32().min(0.2);
+        self.moved = Instant::now();
+        // Letters typed into a number field do not steer.
+        if !ctx.wants_keyboard_input() {
+            let way = ctx.input(|i| {
+                use egui::Key::*;
+                let k = |a, b| i.key_down(a) as i32 as f32 - i.key_down(b) as i32 as f32;
+                let m = if i.modifiers.shift { 5.0 } else { 1.0 };
+                [k(D, A) * m, k(E, Q) * m, k(W, S) * m]
+            });
+            if way != [0.0; 3] {
+                self.play = None;
+                fly(&mut self.s.camera, way, self.speed * dt);
+                ctx.request_repaint();
+            }
+        }
+        let (s, drift) = match self.play {
+            Some(t) => {
+                ctx.request_repaint_after(Duration::from_millis(15));
+                self.s.at((t.elapsed().as_secs_f32() / self.s.animation.seconds).fract())
+            }
+            None => (self.s.clone(), [0.0; 2]),
+        };
+        self.flight.as_ref().unwrap().set(&s, drift, self.place);
+    }
+
+    fn make_video(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.leave_realtime();
+        if let Some(j) = &self.job {
+            j.prog.discard.store(true, Relaxed);
+        }
+        self.stop();
+        self.job = None;
+        self.msg.0.clear();
+        let f = Movie { state: Default::default(), done: Default::default(), path, start: Instant::now() };
+        let (s, st, done, path, ctx) = (self.s.clone(), f.state.clone(), f.done.clone(), f.path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads(s.quality.threads)).build().map_err(|e| e.to_string())?;
+                pool.install(|| video::make(&s, &path, &st))
+            }));
+            *done.lock().unwrap() = Some(r.unwrap_or_else(|_| Err(tr("render failure").into())));
+            ctx.request_repaint();
+        });
+        self.film = Some(f);
+    }
+
+    /// The last frame of the video being made, and its end.
+    fn watch_video(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.film else { return };
+        if let Some((w, h, rgb)) = f.state.picture.lock().unwrap().take() {
+            let img = fit_texture(egui::ColorImage::from_rgb([w, h], &rgb), ctx.input(|i| i.max_texture_side));
+            self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
+            self.shown = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(150));
+        let end = f.done.lock().unwrap().take();
+        if let Some(r) = end {
+            self.msg = match r {
+                Ok(true) => (trf("Saved: {}", &[&f.path.display()]), false),
+                Ok(false) => (tr("Stopped. To continue, create the video again with the same settings and file name.").into(), false),
+                Err(e) => (trf("Could not save {}: {}", &[&f.path.display(), &e]), true),
+            };
+            self.film = None;
+            // The last frame stays until something changes.
+            self.previewed = Some(self.s.clone());
+        }
+    }
+
+    fn video_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let mut film = None;
+        section(ui, "Video", false, |ui| {
+            let a = &mut self.s.animation;
+            num(ui, &mut a.seconds, 0.5..=120.0, "Length, s", "");
+            int(ui, &mut a.fps, 1..=60, "Frames per second", "");
+            ui.label(RichText::new(tr("Camera path")).strong());
+            ui.label(RichText::new(tr("Aim the camera and add views: the video passes through them smoothly. The position of the Sun is remembered too.")).weak());
+            let mut change = None;
+            for i in 0..a.keys.len() {
+                ui.horizontal(|ui| {
+                    if ui.button(trf("View {}", &[&(i + 1)])).on_hover_text(tr("Go to this view")).clicked() {
+                        change = Some((i, 0));
+                    }
+                    if ui.button(tr("Replace")).on_hover_text(tr("Put the current view here")).clicked() {
+                        change = Some((i, 1));
+                    }
+                    if ui.button(tr("Delete")).clicked() {
+                        change = Some((i, 2));
+                    }
+                });
+            }
+            let s = &mut self.s;
+            let now = Key { camera: s.camera.clone(), sun_elevation: s.sun.elevation, sun_azimuth: s.sun.azimuth };
+            match change {
+                Some((i, 0)) => {
+                    let k = s.animation.keys[i].clone();
+                    (s.camera, s.sun.elevation, s.sun.azimuth) = (k.camera, k.sun_elevation, k.sun_azimuth);
+                    self.play = None;
+                }
+                Some((i, 1)) => s.animation.keys[i] = now,
+                Some((i, _)) => {
+                    s.animation.keys.remove(i);
+                }
+                None => {
+                    if ui.button(tr("+ current view")).clicked() {
+                        s.animation.keys.push(now);
+                    }
+                }
+            }
+            let a = &mut self.s.animation;
+            num(ui, &mut a.orbit, -360.0..=360.0, "Flight around the cloud, °", "The camera circles around the cloud, or around a point ahead of it.");
+            num(ui, &mut a.sun_move, -90.0..=90.0, "Sun rises (+) or sets (−) by, °", "");
+            num(ui, &mut a.drift, 0.0..=500.0, "Speed of the clouds, m/s", "Real clouds move at 5–30 m/s; faster is a time-lapse.");
+            num(ui, &mut a.drift_dir, 0.0..=360.0, "They move towards, °", "");
+            ui.label(RichText::new(tr("Quality")).strong());
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut a.fast, true, tr("Fast")).on_hover_text(tr("Ray marching as in realtime: seconds per frame, slightly different light."));
+                ui.selectable_value(&mut a.fast, false, tr("Exact")).on_hover_text(tr("Path tracing with the settings of the frame quality: minutes per frame. Use a noise threshold and denoising."));
+            });
+            if a.fast {
+                int(ui, &mut a.passes, 1..=64, "Passes per frame", "More passes give smoother edges.");
+            }
+            ui.checkbox(&mut a.keep_frames, tr("Keep the frames (PNG)"));
+            let (w, h) = (self.s.quality.width, self.s.quality.height);
+            ui.label(trf("{} frames, {}×{}", &[&self.s.frames(), &w, &h]));
+            let fits = w.max(h) <= 3840 && w.min(h) <= 2160;
+            if !fits {
+                ui.colored_label(Color32::from_rgb(240, 110, 90), tr("A video can be up to 3840×2160: reduce the frame size."));
+            }
+            ui.horizontal(|ui| {
+                let free = self.film.is_none() && !self.final_running();
+                if self.play.is_some() {
+                    if ui.button(tr("Stop playing")).clicked() {
+                        self.play = None;
+                    }
+                } else if ui.add_enabled(free, egui::Button::new(tr("Play"))).on_hover_text(tr("Show the movement in realtime")).clicked() {
+                    self.enter_realtime(&ctx);
+                    self.play = Some(Instant::now());
+                }
+                if ui.add_enabled(free && fits, egui::Button::new(tr("Create video…"))).clicked() {
+                    film = rfd::FileDialog::new().set_file_name("cloud.mp4").add_filter(tr("MP4 video (H.264)"), &["mp4"]).save_file();
+                }
+            });
+        });
+        if let Some(mut p) = film {
+            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+                let mut n = p.into_os_string();
+                n.push(".mp4");
+                p = n.into();
+            }
+            self.make_video(p, &ctx);
+        }
     }
 
     /// Continue a finished or stopped frame for another `n` samples.
@@ -212,7 +430,10 @@ impl App {
 
     /// Develops the current frame in the background so the window does not freeze at 4K.
     fn develop(&mut self, ctx: &egui::Context) {
-        let Some(j) = &self.job else { return };
+        let Some(j) = &self.job else {
+            self.dirty = false;
+            return;
+        };
         let pass = j.prog.pass.load(Relaxed);
         if self.busy {
             return;
@@ -330,7 +551,10 @@ impl App {
                     if ui.selectable_label(self.preset == name, tr(name)).clicked() {
                         // Keep the user's quality and resolution.
                         let q = self.s.quality.clone();
-                        self.s = Settings { quality: q, ..s };
+                        // The views belong to the old scene.
+                        let a = Animation { keys: vec![], ..self.s.animation.clone() };
+                        self.s = Settings { quality: q, animation: a, ..s };
+                        self.play = None;
                         self.preset = name;
                         self.layer = 0;
                     }
@@ -577,10 +801,17 @@ impl App {
         if before != s.post {
             self.dirty = true;
         }
+        self.video_ui(ui);
     }
 
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
+            if let Some(f) = &self.film {
+                if ui.button(RichText::new(tr("Stop")).strong()).clicked() {
+                    f.state.stop();
+                }
+                return;
+            }
             let run = self.running();
             if self.final_running() {
                 if ui.button(RichText::new(tr("Stop")).strong()).clicked() {
@@ -590,6 +821,21 @@ impl App {
                 let b = egui::Button::new(RichText::new(tr("Render")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(30, 100, 180));
                 if ui.add(b).on_hover_text(tr("Render the frame at full quality")).clicked() {
                     self.start(false, ctx);
+                }
+                let mut on = self.flight.is_some();
+                let tip = tr("Fly with W A S D, Q and E (down and up), faster with Shift; drag the picture to look around. The light is computed approximately.");
+                if ui.checkbox(&mut on, tr("Realtime")).on_hover_text(tip).changed() {
+                    if on {
+                        self.enter_realtime(ctx);
+                    } else {
+                        self.leave_realtime();
+                    }
+                }
+                if on {
+                    ui.add(egui::Slider::new(&mut self.speed, 5.0..=5000.0).logarithmic(true).max_decimals(0).text(tr("Flight speed, m/s")));
+                    ui.separator();
+                    ui.checkbox(&mut self.autosave, tr("Autosave"));
+                    return;
                 }
                 ui.checkbox(&mut self.live, tr("Preview on changes"));
                 if !self.live && ui.button(tr("Preview")).clicked() {
@@ -630,7 +876,39 @@ impl App {
     }
 
     fn status(&mut self, ui: &mut Ui) {
-        if let Some(j) = &mut self.job {
+        if let Some(f) = &self.film {
+            let st = &f.state;
+            let (i, n, first) = (st.frame.load(Relaxed), st.frames.load(Relaxed).max(1), st.first.load(Relaxed));
+            let el = f.start.elapsed().as_secs_f32();
+            let bar = if st.encoding.load(Relaxed) {
+                trf("Encoding the video: frame {} of {}", &[&i, &n])
+            } else {
+                let left = if i > first { hms(el / (i - first) as f32 * (n - i) as f32) } else { "…".into() };
+                trf("Video: frame {} of {}, elapsed {}, about {} left", &[&(i + 1).min(n), &n, &hms(el), &left])
+            };
+            ui.add(egui::ProgressBar::new(i as f32 / n as f32).text(bar));
+            let p = st.now.lock().unwrap().clone();
+            let t = if p.baking.load(Relaxed) {
+                trf("Building clouds {}%", &[&(p.bake.load(Relaxed) / 10)])
+            } else if !self.s.animation.fast && !st.encoding.load(Relaxed) {
+                trf("{} / {} samples", &[&p.pass.load(Relaxed), &p.target.load(Relaxed)])
+            } else {
+                " ".into()
+            };
+            ui.label(t);
+        } else if let Some(f) = &self.flight {
+            if let Some(b) = f.building() {
+                ui.add(egui::ProgressBar::new(b).text(trf("Building clouds {}%", &[&(b * 100.0).round()])));
+            } else {
+                let t = self.shot.as_ref().map_or(" ".into(), |s| trf("Realtime: {}×{}, {} frames per second, {} passes", &[&s.w, &s.h, &s.fps.round(), &s.passes]));
+                ui.label(t);
+            }
+            ui.label(match &self.shot {
+                Some(Shot { error: Some(e), .. }) => trf("The GPU is not used: {}", &[&e]),
+                Some(Shot { card: Some((n, k)), .. }) => trf("CPU {}% + {} {}%", &[&((1.0 - k) * 100.0).round(), n, &(k * 100.0).round()]),
+                _ => " ".into(),
+            });
+        } else if let Some(j) = &mut self.job {
             if j.done.load(Relaxed) && j.took.is_none() {
                 j.took = Some(j.start.elapsed());
                 self.dirty = true;
@@ -708,6 +986,15 @@ fn fit_texture(img: egui::ColorImage, side: usize) -> egui::ColorImage {
     egui::ColorImage { size, pixels }
 }
 
+/// Moves the camera right, up and forward by parts of `way`.
+fn fly(c: &mut Camera, k: [f32; 3], way: f32) {
+    let (ys, yc) = c.yaw.to_radians().sin_cos();
+    let (ps, pc) = c.pitch.to_radians().sin_cos();
+    c.x = (c.x + (k[0] * yc + k[2] * ys * pc) * way).clamp(-1e6, 1e6);
+    c.z = (c.z + (-k[0] * ys + k[2] * yc * pc) * way).clamp(-1e6, 1e6);
+    c.alt = (c.alt + (k[1] + k[2] * ps) * way).clamp(2.0, 20000.0);
+}
+
 fn hms(s: f32) -> String {
     let s = s.max(0.0) as u64;
     match s {
@@ -754,10 +1041,12 @@ impl eframe::App for App {
         if let Some(m) = self.saved.lock().unwrap().take() {
             self.msg = m;
         }
+        self.realtime(ctx);
+        self.watch_video(ctx);
         while let Ok(d) = self.rx.try_recv() {
             self.busy = false;
             // Do not show the result of a cancelled render over the new one.
-            if self.job.as_ref().is_some_and(|j| j.id == d.job) {
+            if self.flight.is_none() && self.film.is_none() && self.job.as_ref().is_some_and(|j| j.id == d.job) {
                 let mut d = d;
                 let img = std::mem::take(&mut d.img);
                 self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
@@ -779,13 +1068,16 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_ui(ui));
         });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_gray(18))).show(ctx, |ui| {
+            let room = ui.available_size() * ctx.pixels_per_point();
+            self.place = [room.x.max(16.0) as usize, room.y.max(16.0) as usize];
             let Some(t) = &self.tex else {
                 ui.centered_and_justified(|ui| ui.label(tr("Building the preview…")));
                 return;
             };
             let size = t.size_vec2();
             let preview = self.shown.as_ref().is_some_and(|d| d.preview);
-            let resp = if self.fit || preview {
+            let free = self.flight.is_some();
+            let resp = if self.fit || preview || free {
                 let k = (ui.available_size() / size).min_elem();
                 ui.centered_and_justified(|ui| {
                     ui.add(egui::Image::new((t.id(), size * k)).fit_to_exact_size(size * k).sense(egui::Sense::drag()))
@@ -795,7 +1087,8 @@ impl eframe::App for App {
                 let k = self.zoom / ctx.pixels_per_point();
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| ui.image((t.id(), size * k))).inner
             };
-            if preview && resp.dragged() && !self.final_running() {
+            if (preview || free) && resp.dragged() && !self.final_running() && self.film.is_none() {
+                self.play = None;
                 let angle = match self.s.camera.projection {
                     Projection::Perspective => self.s.camera.fov,
                     Projection::Fisheye => 180.0,
@@ -813,6 +1106,7 @@ impl eframe::App for App {
         let mut cmp = self.s.clone();
         if let Some(p) = &self.previewed {
             cmp.post = p.post.clone();
+            cmp.animation = p.animation.clone();
             for (a, b) in [(&mut cmp.quality, &p.quality)] {
                 // Parameters that do not change how the preview looks.
                 (a.spp, a.noise_threshold, a.time_limit_min, a.threads, a.voxel_scale, a.seed) =
@@ -823,7 +1117,7 @@ impl eframe::App for App {
         let stale = self.previewed.as_ref() != Some(&cmp);
         // A frame that finished a moment ago is not processed yet: a preview must not replace it unsaved.
         let pending = self.job.as_ref().is_some_and(|j| !j.preview && j.took.is_none());
-        if self.live && !pending && stale {
+        if self.live && !pending && stale && self.flight.is_none() && self.film.is_none() {
             let quiet = self.changed_at.elapsed() > Duration::from_millis(250);
             if self.previewed.is_none() || quiet {
                 self.start(true, ctx);
@@ -833,8 +1127,12 @@ impl eframe::App for App {
         }
 
         let every = self.shown.as_ref().map_or(0.3, |d| (d.took.as_secs_f32() * 8.0).clamp(0.3, 20.0));
-        if self.dirty || (self.running() && self.last_dev.elapsed().as_secs_f32() > every) {
+        if self.flight.is_none() && self.film.is_none() && (self.dirty || self.running() && self.last_dev.elapsed().as_secs_f32() > every) {
             self.develop(ctx);
+        }
+        if self.flight.is_some() || self.film.is_some() {
+            // Developing is part of every frame there.
+            self.dirty = false;
         }
         if self.running() || self.busy || self.dirty {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -848,6 +1146,14 @@ impl eframe::App for App {
         let ctx = egui::Context::default();
         let final_job = self.final_running();
         self.stop();
+        self.flight = None;
+        if let Some(f) = &self.film {
+            f.state.stop();
+            let t = Instant::now();
+            while f.done.lock().unwrap().is_none() && t.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let t = Instant::now();
         while final_job && self.running() && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(20));
@@ -917,6 +1223,21 @@ mod tests {
         assert!(s.pixels.iter().all(|c| *c == Color32::from_rgb(100, 50, 25)));
         // Sizes that do not divide evenly keep their last row and column.
         assert_eq!(fit_texture(img(101, 33), 40).size, [34, 11]);
+    }
+
+    #[test]
+    fn flying() {
+        let mut c = Camera { x: 0.0, z: 0.0, alt: 1000.0, yaw: 0.0, pitch: 0.0, ..Default::default() };
+        fly(&mut c, [0.0, 0.0, 1.0], 100.0);
+        assert_eq!((c.x, c.alt, c.z), (0.0, 1000.0, 100.0));
+        c.yaw = 90.0;
+        fly(&mut c, [0.0, 1.0, 1.0], 100.0);
+        assert!((c.x - 100.0).abs() < 0.01 && c.alt == 1100.0);
+        // Right of someone looking along X is back along Z.
+        fly(&mut c, [1.0, 0.0, 0.0], 100.0);
+        assert!((c.z - 0.0).abs() < 0.01);
+        fly(&mut c, [0.0, -1.0, 0.0], 5000.0);
+        assert_eq!(c.alt, 2.0);
     }
 
     #[test]

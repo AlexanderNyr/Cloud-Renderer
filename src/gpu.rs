@@ -16,7 +16,7 @@ const DISPATCH: f32 = 0.03;
 const DEPTH: usize = 3;
 
 /// The thread that feeds the GPU mostly sleeps, but when it wakes it must not queue behind the CPU workers.
-fn raise_priority() {
+pub(crate) fn raise_priority() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -44,7 +44,14 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
-    software: bool,
+    /// The realtime shader, compiled when first needed.
+    live: OnceLock<Result<wgpu::ComputePipeline, String>>,
+    live_asked: std::sync::atomic::AtomicBool,
+    cache: Option<wgpu::PipelineCache>,
+    cache_file: Option<std::path::PathBuf>,
+    /// How long the driver compiled the path tracing shader, s.
+    pub compiled_in: f32,
+    pub(crate) software: bool,
     discrete: bool,
     error: Arc<Mutex<Option<String>>>,
     /// Voxels of the last scene: moving the camera does not upload them again.
@@ -72,6 +79,8 @@ pub fn get(want: &str) -> State {
     m.insert(want.into(), State::Starting);
     let want = want.to_string();
     std::thread::spawn(move || {
+        // Otherwise the driver gets only what the render threads leave of the processor.
+        raise_priority();
         let r = std::panic::catch_unwind(|| open(&want)).unwrap_or(Err("the graphics driver failed".into()));
         let s = r.map_or_else(State::Failed, |g| State::Ready(Arc::new(g)));
         STATES.lock().unwrap().get_or_insert_default().insert(want, s);
@@ -116,6 +125,10 @@ pub fn known_names() -> Option<&'static [String]> {
 }
 
 fn open(want: &str) -> Result<Gpu, String> {
+    // For tests: a driver that needs this many seconds for the shader.
+    if let Some(s) = std::env::var("CLOUD_RENDER_SLOW_DRIVER").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs_f32(s));
+    }
     let w = want.to_lowercase();
     let a = adapters()
         .into_iter()
@@ -125,7 +138,7 @@ fn open(want: &str) -> Result<Gpu, String> {
     let (device, queue) = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
         label: Some("cloud"),
         required_limits: a.limits(),
-        required_features: a.features() & wgpu::Features::TIMESTAMP_QUERY,
+        required_features: a.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE),
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
@@ -140,16 +153,33 @@ fn open(want: &str) -> Result<Gpu, String> {
             e.lock().unwrap().get_or_insert(format!("the GPU was lost: {m}"));
         }
     });
-    let module = device.create_shader_module(wgpu::include_wgsl!("gpu.wgsl"));
+    // Compiling may take the driver minutes on an old computer, so the result is kept on disk.
+    let cache_file = wgpu::util::pipeline_cache_key(&info).and_then(|k| Some(crate::i18n::config_dir()?.join(k)));
+    let cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| {
+        let data = cache_file.as_ref().and_then(|f| std::fs::read(f).ok());
+        // SAFETY: the file is written only by `keep_shaders`. wgpu and the driver check its header, and data of
+        // another card or driver version is ignored.
+        unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data: data.as_deref(), fallback: true })
+        }
+    });
+    let start = Instant::now();
+    let module = shader(&device, include_str!("gpu.wgsl"));
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("trace"),
         layout: None,
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache: cache.as_ref(),
     });
+    let compiled_in = start.elapsed().as_secs_f32();
     let g = Gpu {
+        live: OnceLock::new(),
+        live_asked: Default::default(),
+        cache,
+        cache_file,
+        compiled_in,
         name: info.name,
         device,
         queue,
@@ -160,7 +190,15 @@ fn open(want: &str) -> Result<Gpu, String> {
         vox: Mutex::new(None),
     };
     g.check()?;
+    g.keep_shaders();
     Ok(g)
+}
+
+fn shader(device: &wgpu::Device, src: &str) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks { bounds_checks: false, force_loop_bounding: false, ..Default::default() };
+    // SAFETY: the shaders are our own. All their loops end; indices are computed from the sizes of the buffers, and
+    // the driver checks them on its own where it can. The extra checks only make compiling and running slower.
+    unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) }, checks) }
 }
 
 #[repr(C)]
@@ -238,10 +276,56 @@ struct Job {
 const SLOT: u64 = 80;
 
 impl Gpu {
-    fn check(&self) -> Result<(), String> {
+    fn keep_shaders(&self) {
+        if let (Some(c), Some(f)) = (&self.cache, &self.cache_file) {
+            if let Some(d) = c.get_data() {
+                // Without the file the next start is only slower.
+                let _ = f.parent().map(std::fs::create_dir_all);
+                let part = f.with_extension(format!("{}", std::process::id()));
+                if std::fs::write(&part, d).is_err() || std::fs::rename(&part, f).is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+            }
+        }
+    }
+    /// The realtime shader. Shares the functions of the path tracer.
+    pub(crate) fn live(&self) -> Result<&wgpu::ComputePipeline, String> {
+        self.live
+            .get_or_init(|| {
+                let module = shader(&self.device, concat!(include_str!("gpu.wgsl"), include_str!("live.wgsl")));
+                let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("live"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("live"),
+                    compilation_options: Default::default(),
+                    cache: self.cache.as_ref(),
+                });
+                self.check()?;
+                self.keep_shaders();
+                Ok(p)
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+    /// Whether the realtime shader is compiled. The first call starts that in the background.
+    pub(crate) fn live_ready(this: &Arc<Gpu>) -> Option<Result<(), String>> {
+        if !this.live_asked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let g = this.clone();
+            std::thread::spawn(move || {
+                raise_priority();
+                let _ = g.live();
+            });
+        }
+        this.live.get().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.clone()))
+    }
+    pub(crate) fn device(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+    pub(crate) fn check(&self) -> Result<(), String> {
         self.error.lock().unwrap().take().map_or(Ok(()), Err)
     }
-    fn buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+    pub(crate) fn buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
         let l = self.device.limits();
         let max = l.max_buffer_size.min(l.max_storage_buffer_binding_size);
         if size > max {
@@ -260,7 +344,7 @@ impl Gpu {
     pub(crate) fn kill(&self) {
         self.device.destroy();
     }
-    fn storage(&self, label: &str, data: &[u8]) -> Result<wgpu::Buffer, String> {
+    pub(crate) fn storage(&self, label: &str, data: &[u8]) -> Result<wgpu::Buffer, String> {
         let b = self.buffer(label, data.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
         self.queue.write_buffer(&b, 0, data);
         Ok(b)
@@ -270,7 +354,7 @@ impl Gpu {
         self.check()
     }
     /// Reads a mappable buffer back.
-    fn read<T>(&self, b: &wgpu::Buffer, len: u64, f: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
+    pub(crate) fn read<T>(&self, b: &wgpu::Buffer, len: u64, f: impl FnOnce(&[u8]) -> T) -> Result<T, String> {
         let s = b.slice(..len);
         let ok = Arc::new(Mutex::new(None));
         let o = ok.clone();
@@ -285,7 +369,7 @@ impl Gpu {
         Ok(r)
     }
 
-    fn voxels(&self, vols: &[Arc<Volume>]) -> Result<wgpu::Buffer, String> {
+    pub(crate) fn voxels(&self, vols: &[Arc<Volume>]) -> Result<wgpu::Buffer, String> {
         let mut g = self.vox.lock().unwrap();
         if let Some((v, b)) = &*g {
             if v.len() == vols.len() && v.iter().zip(vols).all(|(a, b)| Arc::ptr_eq(a, b)) {
@@ -318,6 +402,98 @@ impl Gpu {
         *g = Some((vols.to_vec(), b.clone()));
         Ok(b)
     }
+}
+
+/// The scene as the shaders see it: `Params` followed by the volumes, and the tables.
+pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
+    let q = &sc.s.quality;
+    let a: &Atmosphere = &sc.atm;
+    let mut heap: Vec<u32> = vec![];
+    let mut vols = vec![];
+    let mut vox_at = 0usize;
+    for v in &sc.vols {
+        let index_at = heap.len() as u32;
+        heap.extend_from_slice(&v.index);
+        let maxd_at = heap.len() as u32;
+        heap.extend(v.maxd.iter().map(|x| x.to_bits()));
+        let detail_at = heap.len() as u32;
+        debug_assert_eq!(v.detail.len(), DT * DT * DT);
+        heap.extend(v.detail.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        vols.push(Vol {
+            origin: (v.origin + sc.drift).into(),
+            voxel: v.voxel,
+            dims: v.dims.into(),
+            brick: v.brick,
+            index_at,
+            maxd_at,
+            detail_at,
+            vox_at: vox_at as u32,
+            detail_scale: v.detail_scale,
+            detail_k: v.detail_k,
+            sigma: v.sigma,
+            albedo: v.albedo,
+            phase: v.phase.map(|p| p.params()),
+            sigma_scale: v.phase.map(|p| p.sigma_scale),
+            repeats: v.repeat as u32,
+        });
+        vox_at += v.data.len().next_multiple_of(4);
+    }
+    let mut lut = |v: &[glam::Vec3]| {
+        let at = heap.len() as u32;
+        heap.extend(v.iter().flat_map(|c| c.to_array()).map(f32::to_bits));
+        at
+    };
+    let (trans_at, ms_at, env_at) = (lut(&a.trans), lut(&a.ms), lut(&a.env));
+    let g = &sc.s.ground;
+    let p = Params {
+        cam_x: sc.basis.x_axis.into(),
+        fov_k: (sc.s.camera.fov.clamp(1.0, 170.0).to_radians() * 0.5).tan(),
+        cam_y: sc.basis.y_axis.into(),
+        max_dist: sc.max_dist,
+        cam_z: sc.basis.z_axis.into(),
+        projection: match sc.s.camera.projection {
+            Projection::Perspective => 0,
+            Projection::Fisheye => 1,
+            Projection::Panorama => 2,
+        },
+        pos: sc.pos.into(),
+        clamp_at: q.clamp,
+        ray: a.ray.into(),
+        mie_s: a.mie_s,
+        ozone: a.ozone.into(),
+        mie_e: a.mie_e,
+        sun_dir: a.sun_dir.into(),
+        sun_cos: a.sun_cos,
+        sun_e: a.sun_e.into(),
+        sun_r: a.sun_r,
+        ground: a.ground.into(),
+        ms_gain: a.ms_gain,
+        water: g.water_color,
+        wind: g.wind,
+        mie_h: a.mie_h,
+        mie_g: a.mie_g,
+        variation: g.variation,
+        waves: g.waves,
+        exact_orders: q.exact_orders,
+        diffuse_order: q.diffuse_order,
+        max_bounces: q.max_bounces.max(1),
+        steps: sc.s.atmosphere.steps.clamp(4, 256),
+        god_rays: sc.s.atmosphere.god_rays as u32,
+        transparent: q.transparent as u32,
+        show_disk: sc.s.sun.show_disk as u32,
+        ocean: (g.kind == GroundKind::Ocean) as u32,
+        trans_at,
+        ms_at,
+        env_at,
+        nvol: vols.len() as u32,
+    };
+    let mut bytes = bytemuck::bytes_of(&p).to_vec();
+    // The array in the shader must hold at least one element.
+    if vols.is_empty() {
+        vols.push(Vol::zeroed());
+    }
+    bytes.extend_from_slice(bytemuck::cast_slice(&vols));
+    (bytes, heap)
 }
 
 /// Results of a dispatch on their way back.
@@ -361,6 +537,8 @@ pub struct Session {
     /// Samples started per dispatch, recent maximum.
     rate: u32,
     alive: u32,
+    /// Time the card spent on our work, s.
+    pub busy: f32,
     read_at: Instant,
     read_cost: f32,
 }
@@ -370,92 +548,7 @@ impl Session {
         // An error left by a cancelled render is not ours.
         let _ = gpu.check();
         let q = &sc.s.quality;
-        let a: &Atmosphere = &sc.atm;
-        let mut heap: Vec<u32> = vec![];
-        let mut vols = vec![];
-        let mut vox_at = 0usize;
-        for v in &sc.vols {
-            let index_at = heap.len() as u32;
-            heap.extend_from_slice(&v.index);
-            let maxd_at = heap.len() as u32;
-            heap.extend(v.maxd.iter().map(|x| x.to_bits()));
-            let detail_at = heap.len() as u32;
-            debug_assert_eq!(v.detail.len(), DT * DT * DT);
-            heap.extend(v.detail.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-            vols.push(Vol {
-                origin: v.origin.into(),
-                voxel: v.voxel,
-                dims: v.dims.into(),
-                brick: v.brick,
-                index_at,
-                maxd_at,
-                detail_at,
-                vox_at: vox_at as u32,
-                detail_scale: v.detail_scale,
-                detail_k: v.detail_k,
-                sigma: v.sigma,
-                albedo: v.albedo,
-                phase: v.phase.map(|p| p.params()),
-                sigma_scale: v.phase.map(|p| p.sigma_scale),
-                repeats: v.repeat as u32,
-            });
-            vox_at += v.data.len().next_multiple_of(4);
-        }
-        let mut lut = |v: &[glam::Vec3]| {
-            let at = heap.len() as u32;
-            heap.extend(v.iter().flat_map(|c| c.to_array()).map(f32::to_bits));
-            at
-        };
-        let (trans_at, ms_at, env_at) = (lut(&a.trans), lut(&a.ms), lut(&a.env));
-        let g = &sc.s.ground;
-        let p = Params {
-            cam_x: sc.basis.x_axis.into(),
-            fov_k: (sc.s.camera.fov.clamp(1.0, 170.0).to_radians() * 0.5).tan(),
-            cam_y: sc.basis.y_axis.into(),
-            max_dist: sc.max_dist,
-            cam_z: sc.basis.z_axis.into(),
-            projection: match sc.s.camera.projection {
-                Projection::Perspective => 0,
-                Projection::Fisheye => 1,
-                Projection::Panorama => 2,
-            },
-            pos: sc.pos.into(),
-            clamp_at: q.clamp,
-            ray: a.ray.into(),
-            mie_s: a.mie_s,
-            ozone: a.ozone.into(),
-            mie_e: a.mie_e,
-            sun_dir: a.sun_dir.into(),
-            sun_cos: a.sun_cos,
-            sun_e: a.sun_e.into(),
-            sun_r: a.sun_r,
-            ground: a.ground.into(),
-            ms_gain: a.ms_gain,
-            water: g.water_color,
-            wind: g.wind,
-            mie_h: a.mie_h,
-            mie_g: a.mie_g,
-            variation: g.variation,
-            waves: g.waves,
-            exact_orders: q.exact_orders,
-            diffuse_order: q.diffuse_order,
-            max_bounces: q.max_bounces.max(1),
-            steps: sc.s.atmosphere.steps.clamp(4, 256),
-            god_rays: sc.s.atmosphere.god_rays as u32,
-            transparent: q.transparent as u32,
-            show_disk: sc.s.sun.show_disk as u32,
-            ocean: (g.kind == GroundKind::Ocean) as u32,
-            trans_at,
-            ms_at,
-            env_at,
-            nvol: vols.len() as u32,
-        };
-        let mut bytes = bytemuck::bytes_of(&p).to_vec();
-        // The array in the shader must hold at least one element.
-        if vols.is_empty() {
-            vols.push(Vol::zeroed());
-        }
-        bytes.extend_from_slice(bytemuck::cast_slice(&vols));
+        let (bytes, heap) = scene_data(sc);
 
         use wgpu::BufferUsages as U;
         let slots: u32 = if gpu.software { 4096 } else if gpu.discrete { 1 << 18 } else { 1 << 16 };
@@ -518,6 +611,7 @@ impl Session {
             lag: Default::default(),
             rate: slots.min(1 << 14),
             alive: 0,
+            busy: 0.0,
             read_at: Instant::now(),
             read_cost: 0.0,
             gpu,
@@ -668,6 +762,7 @@ impl Session {
         } else {
             p.sent.elapsed().as_secs_f32() / (self.pending.len() + 1) as f32
         };
+        self.busy += time;
         let taken = c[0].min(p.total) - self.taken;
         self.taken += taken;
         self.alive = c[1];
@@ -727,6 +822,9 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&m)
             .unwrap();
+        let live = [src, include_str!("live.wgsl")].concat();
+        let l = naga::front::wgsl::parse_str(&live).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&live)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&l).unwrap();
         let get = |name: &str| {
             let t = m.types.iter().find(|t| t.1.name.as_deref() == Some(name)).unwrap().1;
             let naga::TypeInner::Struct { members, span } = &t.inner else { panic!("{name}") };

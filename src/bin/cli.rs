@@ -1,11 +1,11 @@
 //! Command-line version: rendering without a window (servers, batch jobs).
-use cloud_render::{gpu, post, render::*, settings::*};
+use cloud_render::{gpu, post, render::*, settings::*, video};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-CloudRenderCli - renders one frame of clouds
+CloudRenderCli - renders a frame or a video of clouds
 
   CloudRenderCli [options]
 
@@ -22,6 +22,15 @@ CloudRenderCli - renders one frame of clouds
   --gpu NAME          part of the GPU name (default: the fastest one)
   --gpus              list the GPUs
   --set path=value    any setting: --set sun.elevation=12 --set layers.0.lwc=0.8
+  --video FILE.mp4    make a video instead of a picture
+  --seconds N         its length (default 10)
+  --fps N             frames per second (default 24)
+  --method M          fast (ray marching, default) or exact (path tracing, as for pictures)
+  --passes N          passes per frame of the fast method (default 8)
+  --orbit DEG         flight around the cloud
+  --sun-move DEG      change of the height of the Sun
+  --wind M/S          speed of the clouds; its direction is animation.drift_dir
+                      A stopped video continues when the same command is run again.
   --dump FILE         write the resulting settings to JSON and exit
   --list              list the scenes
   --version           print the version
@@ -44,7 +53,7 @@ fn run() -> Result<(), String> {
     let mut a = std::env::args().skip(1);
     let mut s = Settings::default();
     let mut out = "cloud.png".to_string();
-    let (mut sets, mut dump) = (vec![], None);
+    let (mut sets, mut dump, mut film) = (vec![], None, None);
     while let Some(k) = a.next() {
         if k == "--help" || k == "-h" {
             print!("{HELP}");
@@ -95,6 +104,18 @@ fn run() -> Result<(), String> {
             })),
             "--gpu" => sets.push(format!("quality.gpu=\"{}\"", v.replace(['"', '\\'], ""))),
             "--set" => sets.push(v),
+            "--video" => film = Some(v),
+            "--seconds" => sets.push(format!("animation.seconds={v}")),
+            "--fps" => sets.push(format!("animation.fps={v}")),
+            "--passes" => sets.push(format!("animation.passes={v}")),
+            "--orbit" => sets.push(format!("animation.orbit={v}")),
+            "--sun-move" => sets.push(format!("animation.sun_move={v}")),
+            "--wind" => sets.push(format!("animation.drift={v}")),
+            "--method" => sets.push(format!("animation.fast={}", match v.as_str() {
+                "fast" => true,
+                "exact" => false,
+                _ => return Err(bad(String::new())),
+            })),
             "--dump" => dump = Some(v),
             _ => return Err(format!("unknown option {k}\n\n{HELP}")),
         }
@@ -110,6 +131,9 @@ fn run() -> Result<(), String> {
     s.sanitize();
     if let Some(f) = dump {
         return std::fs::write(&f, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string());
+    }
+    if let Some(f) = film {
+        return make_video(&s, Path::new(&f));
     }
     let q = &s.quality;
     // Better now than after hours of rendering.
@@ -156,11 +180,44 @@ fn run() -> Result<(), String> {
         eprintln!("The GPU is not used: {e}");
     }
     if g > 0.0 {
+        let ((at, busy), made) = (*p.gpu_joined.lock().unwrap(), *p.gpu_compiled.lock().unwrap());
+        eprintln!("GPU: shader compiled in {made:.1} s, joined after {at:.1} s, computed for {busy:.1} s since");
         eprintln!("CPU {:.0}%, {} {:.0}%", 100.0 * c / (c + g), p.gpu_name.lock().unwrap(), 100.0 * g / (c + g));
     }
     let h = post::denoise(&film.snapshot(), s.post.denoise);
     post::save(&h, &s.post, q.transparent, Path::new(&out))?;
     println!("Saved: {out}");
+    Ok(())
+}
+
+fn make_video(s: &Settings, path: &Path) -> Result<(), String> {
+    video::check(s, path)?;
+    rayon::ThreadPoolBuilder::new().num_threads(s.quality.threads as usize).build_global().map_err(|e| e.to_string())?;
+    let st = video::State::default();
+    let t = Instant::now();
+    let r = std::thread::scope(|sp| {
+        let job = sp.spawn(|| video::make(s, path, &st));
+        while !job.is_finished() {
+            std::thread::park_timeout(Duration::from_millis(200));
+            let (i, n, first) =
+                (st.frame.load(Ordering::Relaxed), st.frames.load(Ordering::Relaxed), st.first.load(Ordering::Relaxed));
+            let el = t.elapsed().as_secs_f32();
+            if st.encoding.load(Ordering::Relaxed) {
+                eprint!("\rEncoding: frame {i} of {n}                                   ");
+            } else if i > first {
+                eprint!("\rFrame {i} of {n}, elapsed {el:.0} s, left ~{:.0} s   ", el / (i - first) as f32 * (n - i) as f32);
+            } else {
+                eprint!("\rFrame {i} of {n}, elapsed {el:.0} s   ");
+            }
+        }
+        eprintln!();
+        job.join()
+    });
+    r.map_err(|_| "the render failed")??;
+    let (n, first) = (s.frames(), st.first.load(Ordering::Relaxed));
+    let el = t.elapsed().as_secs_f32();
+    eprintln!("Video: {} frames in {el:.1} s, {:.2} s per frame", n - first, el / (n - first).max(1) as f32);
+    println!("Saved: {}", path.display());
     Ok(())
 }
 

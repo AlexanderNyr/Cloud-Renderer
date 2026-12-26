@@ -20,16 +20,23 @@ pub(crate) const SEG: usize = TILE;
 pub struct Scene {
     pub s: Settings,
     pub vols: Vec<Arc<Volume>>,
-    pub atm: Atmosphere,
+    pub atm: Arc<Atmosphere>,
+    /// How far the wind has carried the clouds, m.
+    pub drift: Vec3,
     pub(crate) basis: Mat3,
     pub(crate) pos: Vec3,
-    noise: Field,
+    pub(crate) noise: Field,
     pub(crate) max_dist: f32,
 }
 
 /// Cache of baked layers: the camera, the sun and so on change without rebuilding voxels.
 #[derive(Default)]
-pub struct Cache(Vec<(CloudLayer, f32, Arc<Volume>)>);
+pub struct Cache {
+    layers: Vec<(CloudLayer, f32, Arc<Volume>)>,
+    air: Option<(crate::settings::Atmosphere, SunCfg, f32, Arc<Atmosphere>)>,
+    /// A less accurate sky, for realtime.
+    pub quick: bool,
+}
 
 /// Render state visible from outside.
 #[derive(Default)]
@@ -48,6 +55,10 @@ pub struct Progress {
     pub cpu_samples: AtomicU64,
     pub gpu_samples: AtomicU64,
     pub gpu_name: Mutex<String>,
+    /// When the GPU began to work, s from the start of the render (0: not yet), and how long it was busy since.
+    pub gpu_joined: Mutex<(f32, f32)>,
+    /// How long the driver compiled the shader, s.
+    pub gpu_compiled: Mutex<f32>,
     /// Why the GPU does not take part.
     pub gpu_error: Mutex<Option<String>>,
 }
@@ -132,27 +143,41 @@ pub fn lum(c: Vec3) -> f32 {
 
 impl Scene {
     pub fn build(s: &Settings, cache: &mut Cache, p: &Progress) -> Option<Scene> {
+        if s.quality.device != Device::Cpu {
+            // The driver compiles the shader while the clouds are built.
+            gpu::get(&s.quality.gpu);
+        }
         p.baking.store(true, Ordering::Relaxed);
         let mut vols = vec![];
         let mut keep = vec![];
         for l in s.layers.iter().filter(|l| l.enabled) {
             let vs = s.quality.voxel_scale;
-            let v = match cache.0.iter().find(|(a, b, _)| a == l && *b == vs) {
+            let v = match cache.layers.iter().find(|(a, b, _)| a == l && *b == vs) {
                 Some(x) => x.2.clone(),
                 None => Arc::new(Volume::bake(l, vs, &p.cancel, &p.bake)?),
             };
             keep.push((l.clone(), vs, v.clone()));
             vols.push(v);
         }
-        cache.0 = keep;
+        cache.layers = keep;
         p.baking.store(false, Ordering::Relaxed);
-        let mid = vols.first().map_or(1000.0, |v| v.mid_alt);
+        let mid = vols.first().map_or(1000.0, |v| v.mid_alt).max(0.0) * 1e-3;
+        let atm = match &cache.air {
+            Some((a, b, m, air)) if (a, b, *m) == (&s.atmosphere, &s.sun, mid) => air.clone(),
+            old => {
+                let old = old.as_ref().filter(|o| o.0 == s.atmosphere && o.1.angular_diameter == s.sun.angular_diameter);
+                let steps = if cache.quick { 16 } else { 64 };
+                Arc::new(Atmosphere::with_steps(&s.atmosphere, &s.sun, mid, steps, old.map(|o| &*o.3)))
+            }
+        };
+        cache.air = Some((s.atmosphere.clone(), s.sun.clone(), mid, atm.clone()));
         let c = &s.camera;
         let basis = Mat3::from_rotation_y(c.yaw.to_radians())
             * Mat3::from_rotation_x(-c.pitch.to_radians())
             * Mat3::from_rotation_z(-c.roll.to_radians());
         Some(Scene {
-            atm: Atmosphere::new(&s.atmosphere, &s.sun, mid.max(0.0) * 1e-3),
+            atm,
+            drift: Vec3::ZERO,
             basis,
             pos: Vec3::new(c.x, c.alt.max(1.0), c.z),
             noise: Field { dom: (4.0e6, 4.0e6), seed: 99 },
@@ -162,7 +187,7 @@ impl Scene {
         })
     }
 
-    fn camera_ray(&self, x: f32, y: f32) -> Option<Vec3> {
+    pub(crate) fn camera_ray(&self, x: f32, y: f32) -> Option<Vec3> {
         let (w, h) = (self.s.quality.width as f32, self.s.quality.height as f32);
         let d = match self.s.camera.projection {
             Projection::Perspective => {
@@ -192,6 +217,7 @@ impl Scene {
     fn collide(&self, o: Vec3, d: Vec3, t1: f32, k: usize, rng: &mut Rng) -> Option<(f32, usize)> {
         let mut best = None;
         let mut end = t1;
+        let o = o - self.drift;
         for (i, v) in self.vols.iter().enumerate() {
             if let Some(t) = v.sample(o, d, end, v.phase[k].sigma_scale, rng) {
                 end = t;
@@ -203,6 +229,7 @@ impl Scene {
 
     fn shadow(&self, o: Vec3, d: Vec3, k: usize, rng: &mut Rng) -> f32 {
         let mut t = 1.0;
+        let o = o - self.drift;
         for v in &self.vols {
             t *= v.transmittance(o, d, self.max_dist, v.phase[k].sigma_scale, rng);
             if t <= 0.0 {
@@ -212,7 +239,7 @@ impl Scene {
         t
     }
 
-    fn ground_albedo(&self, p: Vec3, dist: f32) -> Vec3 {
+    pub(crate) fn ground_albedo(&self, p: Vec3, dist: f32) -> Vec3 {
         let g = &self.s.ground;
         let base = Vec3::from(self.s.atmosphere.ground_albedo);
         if g.variation <= 0.0 {
@@ -409,7 +436,7 @@ fn q_steps(n: u32, km: f64) -> usize {
     (n * (km / 40.0).sqrt().clamp(0.25, 1.0)).ceil() as usize
 }
 
-fn ground_hit(o: Vec3, d: Vec3) -> Option<f32> {
+pub(crate) fn ground_hit(o: Vec3, d: Vec3) -> Option<f32> {
     if d.y >= 0.0 {
         return None;
     }
@@ -470,6 +497,7 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
     };
     let mut session: Option<Session> = None;
     let mut use_gpu = q.device != Device::Cpu;
+    let joined = || p.gpu_joined.lock().unwrap().0 = start.elapsed().as_secs_f32().max(1e-3);
 
     let mut pass = p.pass.load(Ordering::Relaxed);
     while pass < target && !stop() {
@@ -499,7 +527,7 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
         });
         std::thread::scope(|scope| {
             let worker = use_gpu.then(|| {
-                let on_gpu = || gpu_loop(sc, film, &mut session, &queue, &segs, run, p, &stop, &|n| {
+                let on_gpu = || gpu_loop(sc, film, &mut session, &queue, &segs, run, p, &stop, &joined, &|n| {
                     p.gpu_samples.fetch_add(n as u64, Ordering::Relaxed);
                     advance(n as u64)
                 });
@@ -605,6 +633,7 @@ fn gpu_loop(
     run: u32,
     p: &Progress,
     stop: &dyn Fn() -> bool,
+    joined: &dyn Fn(),
     done: &dyn Fn(u32),
 ) -> Result<(), String> {
     let q = &sc.s.quality;
@@ -619,7 +648,9 @@ fn gpu_loop(
             }
         };
         *p.gpu_name.lock().unwrap() = g.name.clone();
+        *p.gpu_compiled.lock().unwrap() = g.compiled_in;
         *session = Some(Session::new(g, sc, film, run)?);
+        joined();
     }
     let mut taken = vec![];
     let share = q.device == Device::Both;
@@ -635,6 +666,7 @@ fn gpu_loop(
         stop,
         done,
     );
+    p.gpu_joined.lock().unwrap().1 = session.as_ref().unwrap().busy;
     if r.is_err() {
         gpu::forget(&q.gpu);
         queue.left.lock().unwrap().extend(taken);

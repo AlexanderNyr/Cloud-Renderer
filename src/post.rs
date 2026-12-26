@@ -205,9 +205,13 @@ pub fn exposure(h: &Hdr, p: &Post) -> f32 {
 
 /// Final image: sRGB gamma, 0..1.
 pub fn develop(h: &Hdr, p: &Post) -> Vec<Vec3> {
+    develop_at(h, p, exposure(h, p))
+}
+
+/// The same with a given exposure: neighboring frames of a video must not flicker.
+pub fn develop_at(h: &Hdr, p: &Post, e: f32) -> Vec<Vec3> {
     let mut c = h.rgb.clone();
     bloom(&mut c, h.w, h.h, p.bloom, p.bloom_radius);
-    let e = exposure(h, p);
     let wb = Vec3::new(1.0 + 0.25 * p.temperature, 1.0 - 0.15 * p.tint, 1.0 - 0.25 * p.temperature);
     let (w, hh) = (h.w as f32, h.h as f32);
     c.par_iter_mut().enumerate().for_each(|(i, v)| {

@@ -40,7 +40,7 @@ const QUICK: &str = "--size 32x20 --spp 4 --voxels 0.1 --device cpu --threads 2"
 fn information() {
     let d = Dir::new("info");
     let help = ok(&d.0, "--help");
-    for o in ["--preset", "--settings", "--out", "--size", "--device", "--gpus", "--set", "--dump", "--version"] {
+    for o in ["--preset", "--settings", "--out", "--size", "--device", "--gpus", "--set", "--dump", "--version", "--video", "--seconds", "--fps", "--method", "--passes", "--orbit", "--sun-move", "--wind"] {
         assert!(help.contains(o), "{o} is not documented");
     }
     assert!(ok(&d.0, "--version").contains(env!("CARGO_PKG_VERSION")));
@@ -146,4 +146,21 @@ fn unknown_card_does_not_stop_the_render() {
     let d = Dir::new("card");
     let t = ok(&d.0, "--size 32x20 --spp 4 --voxels 0.1 --device gpu --gpu nonexistent --out a.png");
     assert!(t.contains("The GPU is not used") && d.0.join("a.png").exists(), "{t}");
+}
+
+#[test]
+fn videos() {
+    let d = Dir::new("video");
+    let all = "--seconds 0.5 --fps 8 --orbit 30 --sun-move -5 --wind 50 --video";
+    for m in ["fast", "exact"] {
+        let t = ok(&d.0, &format!("{QUICK} --method {m} --passes 2 {all} {m}.mp4"));
+        assert!(t.contains("Video: 4 frames") && t.contains(&format!("Saved: {m}.mp4")), "{t}");
+        let f = std::fs::read(d.0.join(format!("{m}.mp4"))).unwrap();
+        assert!(&f[4..8] == b"ftyp" && f.windows(4).any(|w| w == b"moov"));
+        // Nothing else is left.
+        assert!(!d.0.join(format!("{m}.mp4.frames")).exists());
+    }
+    assert!(fails(&d.0, &format!("{QUICK} --video a.avi")).contains(".mp4"));
+    assert!(fails(&d.0, &format!("{QUICK} --method slow --video a.mp4")).contains("--method"));
+    assert!(fails(&d.0, "--size 7680x4320 --video a.mp4").contains("3840x2160"));
 }

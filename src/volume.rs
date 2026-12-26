@@ -202,8 +202,59 @@ impl Volume {
         (self.data.len() + self.index.len() * 4) as f32 / 1048576.0
     }
 
+    /// Density of the voxels at any point, without the edge detail.
     #[inline(always)]
-    fn density(&self, b: u32, cell: IVec3, p: Vec3) -> f32 {
+    pub(crate) fn at(&self, p: Vec3) -> f32 {
+        let mut c = ((p - self.origin) / self.brick).floor().as_ivec3();
+        let cell = c;
+        if self.repeat {
+            c.x = c.x.rem_euclid(self.dims.x);
+            c.z = c.z.rem_euclid(self.dims.z);
+        }
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(self.dims).any() {
+            return 0.0;
+        }
+        match self.index[((c.y * self.dims.z + c.z) * self.dims.x + c.x) as usize] {
+            EMPTY => 0.0,
+            b => self.smooth(b, cell, p),
+        }
+    }
+
+    /// Mean density of the eight halves of a brick.
+    pub(crate) fn halves(&self, brick: usize) -> [f32; 8] {
+        let b = self.index[brick];
+        if b == EMPTY {
+            return [0.0; 8];
+        }
+        let v = &self.data[b as usize * N3..][..N3];
+        std::array::from_fn(|k| {
+            let (x0, y0, z0) = ((k & 1) * 4, (k >> 1 & 1) * 4, (k >> 2) * 4);
+            let mut s = 0.0;
+            for i in 0..125 {
+                let d = v[((y0 + i / 25) * N + z0 + i / 5 % 5) * N + x0 + i % 5] as f32 / 255.0;
+                // With the average edge erosion, see `density`.
+                let e = 0.5 * self.detail_k * (1.0 - d);
+                s += ((d - e) / (1.0 - e)).max(0.0);
+            }
+            s / 125.0
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn density(&self, b: u32, cell: IVec3, p: Vec3) -> f32 {
+        let d = self.smooth(b, cell, p);
+        if self.detail_k == 0.0 || d >= 0.95 {
+            return d;
+        }
+        let w = ((p - self.origin) * self.detail_scale).floor().as_ivec3() & IVec3::splat(DT as i32 - 1);
+        let n = self.detail[(w.y as usize * DT + w.z as usize) * DT + w.x as usize] as f32 * (1.0 / 255.0);
+        // It only lowers the density, so the brick majorant stays valid.
+        let e = n * self.detail_k * (1.0 - d);
+        ((d - e) / (1.0 - e)).max(0.0)
+    }
+
+    #[inline(always)]
+    fn smooth(&self, b: u32, cell: IVec3, p: Vec3) -> f32 {
         let q = ((p - self.origin) / self.voxel - cell.as_vec3() * B as f32).clamp(Vec3::ZERO, Vec3::splat(7.9999));
         let i = q.as_uvec3();
         let f = q - i.as_vec3();
@@ -213,20 +264,12 @@ impl Volume {
         let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
         let a = l(l(g(0), g(1), f.x), l(g(N), g(N + 1), f.x), f.z);
         let c = l(l(g(N * N), g(N * N + 1), f.x), l(g(N * N + N), g(N * N + N + 1), f.x), f.z);
-        let d = l(a, c, f.y) * (1.0 / 255.0);
-        if self.detail_k == 0.0 || d >= 0.95 {
-            return d;
-        }
-        let w = (p * self.detail_scale).floor().as_ivec3() & IVec3::splat(DT as i32 - 1);
-        let n = self.detail[(w.y as usize * DT + w.z as usize) * DT + w.x as usize] as f32 * (1.0 / 255.0);
-        // It only lowers the density, so the brick majorant stays valid.
-        let e = n * self.detail_k * (1.0 - d);
-        ((d - e) / (1.0 - e)).max(0.0)
+        l(a, c, f.y) * (1.0 / 255.0)
     }
 
     /// Walks non-empty bricks along a ray: f(brick, cell, t0, t1) → true to stop.
     #[inline(always)]
-    fn walk(&self, o: Vec3, d: Vec3, t0: f32, t1: f32, mut f: impl FnMut(u32, IVec3, f32, f32) -> bool) {
+    pub(crate) fn walk(&self, o: Vec3, d: Vec3, t0: f32, t1: f32, mut f: impl FnMut(u32, IVec3, f32, f32) -> bool) {
         let hi = self.origin + self.dims.as_vec3() * self.brick;
         let (mut ta, mut te) = (t0, t1);
         for a in 0..3 {

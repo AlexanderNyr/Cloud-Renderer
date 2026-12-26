@@ -9,12 +9,17 @@ use std::f32::consts::PI;
 
 pub const RG: f64 = 6360.0;
 const TOP: f64 = 100.0;
+/// Points of `column`.
+pub(crate) const AIR: usize = 32;
+/// Its far end: farther than the edge of the atmosphere in any direction, km.
+const AIR_KM: f32 = 1200.0;
 const TW: usize = 256;
 const TH: usize = 64;
 const MS: usize = 32;
 const EW: usize = 512;
 const EH: usize = 256;
 
+#[derive(Clone)]
 pub struct Atmosphere {
     pub(crate) ray: Vec3,
     pub(crate) mie_s: f32,
@@ -66,6 +71,11 @@ pub fn limits(h: f64, mu: f64) -> (Option<f64>, f64) {
 
 impl Atmosphere {
     pub fn new(c: &Cfg, s: &SunCfg, cloud_alt_km: f32) -> Self {
+        Self::with_steps(c, s, cloud_alt_km, 64, None)
+    }
+
+    /// `steps` sets the accuracy of the sky. An atmosphere with the same settings and another sun saves time.
+    pub(crate) fn with_steps(c: &Cfg, s: &SunCfg, cloud_alt_km: f32, steps: usize, old: Option<&Atmosphere>) -> Self {
         let el = s.elevation.to_radians();
         let az = s.azimuth.to_radians();
         let sun_dir = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos());
@@ -87,6 +97,9 @@ impl Atmosphere {
             ms: vec![],
             env: vec![],
         };
+        if let Some(o) = old {
+            (a.trans, a.ms) = (o.trans.clone(), o.ms.clone());
+        } else {
         a.trans = (0..TW * TH)
             .into_par_iter()
             .map(|i| {
@@ -113,12 +126,13 @@ impl Atmosphere {
                 a.compute_ms(h.max(0.01), ms)
             })
             .collect();
+        }
         a.env = (0..EW * EH)
             .into_par_iter()
             .map(|i| {
                 let d = Self::env_dir((i % EW) as f32 + 0.5, (i / EW) as f32);
                 let mut rng = Rng::new(i as u64, 77);
-                a.sky(cloud_alt_km, d, &mut rng, 64)
+                a.sky(cloud_alt_km, d, &mut rng, steps)
             })
             .collect();
         a
@@ -192,6 +206,48 @@ impl Atmosphere {
         }
         let k = 1.0 / (n * n) as f32;
         l2 * k / (Vec3::ONE - f * k)
+    }
+
+    /// Distance of point `k` of a column, km.
+    pub(crate) fn air_km(k: usize) -> f32 {
+        AIR_KM * (k as f32 / AIR as f32).powi(3)
+    }
+    /// The inverse: position in a column, 0..AIR.
+    pub(crate) fn air_at(km: f32) -> f32 {
+        (km / AIR_KM).max(0.0).cbrt().min(0.9999) * AIR as f32
+    }
+    /// Transmittance and in-scattered light from the camera to every `air_km`. Rays below the horizon go on
+    /// through the ground as if it were air of zero altitude, so that columns can be interpolated.
+    /// `lit` tells how much sunlight the clouds let through to a point of the ray.
+    pub(crate) fn column(&self, alt_km: f32, d: Vec3, lit: impl Fn(f32) -> f32) -> [(Vec3, Vec3); AIR + 1] {
+        let (h0, mu0) = (alt_km as f64, d.y as f64);
+        let r0 = RG + h0;
+        let c = d.dot(self.sun_dir);
+        let pr = 3.0 / (16.0 * PI) * (1.0 + c * c);
+        let g = self.mie_g;
+        let k = 1.0 + g * g - 2.0 * g * c;
+        let pm = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * k * k.sqrt());
+        let mut out = [(Vec3::ONE, Vec3::ZERO); AIR + 1];
+        let (mut t, mut sum) = (Vec3::ONE, Vec3::ZERO);
+        for i in 0..AIR {
+            let (t0, t1) = (Self::air_km(i), Self::air_km(i + 1));
+            let tm = 0.5 * (t0 + t1) as f64;
+            let h = advance(h0, mu0, tm);
+            if h < TOP {
+                let h = h.max(0.0);
+                let l = self.local(h as f32);
+                let st = (-l.ext * (t1 - t0)).exp();
+                let int = (Vec3::ONE - st) / l.ext.max(Vec3::splat(1e-9)) * t;
+                let ms = ((r0 * self.sun_dir.y as f64 + tm * c as f64) / (RG + h)) as f32;
+                sum += int
+                    * self.sun_e
+                    * ((l.ray * pr + Vec3::splat(l.mie * pm)) * self.sun_t(h as f32, ms) * lit(tm as f32)
+                        + (l.ray + Vec3::splat(l.mie)) * self.ms_at(h as f32, ms));
+                t *= st;
+            }
+            out[i + 1] = (t, sum);
+        }
+        out
     }
 
     /// In-scattered light and transmittance over the segment [0, dist] km.
