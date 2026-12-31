@@ -50,6 +50,17 @@ On the command line:
 
 The clouds move as a whole; their shape does not change with time.
 
+## Astronomical sky
+
+Enable **Calculate from date, time and place** to compute the Sun, Moon, stars and solar eclipses for an observer.
+The hour is local civil time; the UTC offset includes daylight saving time, and longitude is east-positive.
+**Time-lapse over video** advances that date and time during the animation.
+
+**Show the Moon** controls the lunar disk, moonlight and occultation together: hiding it also removes its eclipse
+geometry. **Solar eclipses** applies the eclipse while the Moon is visible. In automatic mode, video keyframes
+override the calculated Sun elevation and azimuth, and **Sun rises/sets** is added afterwards; with no keyframes it
+is an offset from the calculated elevation.
+
 ## CPU and GPU
 
 | "Render on" | Command line | |
@@ -90,7 +101,8 @@ and add a line to `LANGS` in `src/i18n.rs`. `cargo test i18n` checks that all tr
 - Volumetric path tracing (delta tracking and ratio tracking) with up to thousands of scattering events per path.
 - Droplet phase function: an approximation of Mie theory (Jendersie and d'Eon, 2023) by droplet diameter.
 - Density is set by the water content in g/m³.
-- Spherical atmosphere: Rayleigh, aerosol, ozone, multiple scattering, cloud shadows in haze.
+- Spherical atmosphere LUTs: Rayleigh, aerosol, ozone, multiple scattering, cloud shadows in haze. LUTs use the selected model's local geocentric radius; direct CPU/GPU ray integration samples the selected ellipsoid/geoid height field, and lookup directions use the local vertical frame.
+- Earth geometry: **Astronomy → Earth model** selects WGS-84 ellipsoidal heights or EGM2008 orthometric heights. WGS-84 uses a full local quadratic (including mixed terms) for surface height, normals and intersections. The full 5 arc-minute GeographicLib grid in `assets/geoid/egm2008-5.u16` (16-bit samples, `N = -108 + 0.003 * sample`) is fitted to a local quadratic geoid height field shared by CPU and GPU; see `assets/geoid/README.txt` for provenance and height relationships. Non-repeating cloud volumes follow this surface; periodic layers retain their original tangent-periodic frame so tiling does not repeat a height patch.
 - Realtime: ray marching through the same voxels, with optical depths to the Sun, up and down in a coarse grid.
   `src/live.wgsl` is a port of `src/live.rs`, and a test compares them in every scene.
 - Cloud shapes are procedural (not a fluid simulation) and stored in a sparse voxel grid.

@@ -30,6 +30,8 @@ wgpu = { version = "31", default-features = false, features = ["std", "vulkan", 
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
+# High-precision solar and lunar ephemerides (MIT). The library is named `astro`.
+astro-rust = "2.1.0"
 
 [profile.release]
 opt-level = 3

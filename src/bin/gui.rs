@@ -663,6 +663,26 @@ impl App {
             int(ui, &mut l.voxels, 64..=3072, "Voxels along the longest side", "Memory and build time grow roughly as the square to the cube.");
         });
 
+        section(ui, "Astronomy", true, |ui| {
+            let k = &mut s.sky;
+            combo(ui, "Earth model", &mut k.earth_model, cloud_render::earth::EarthModel::ALL, cloud_render::earth::EarthModel::label);
+            ui.checkbox(&mut k.automatic, tr("Calculate from date, time and place"));
+            if k.automatic {
+                int(ui, &mut k.year, 1..=9999, "Year", "");
+                int(ui, &mut k.month, 1..=12, "Month", "");
+                int(ui, &mut k.day, 1..=31, "Day", "");
+                num(ui, &mut k.hour, 0.0..=24.0, "Local hour", "");
+                num(ui, &mut k.utc_offset, -14.0..=14.0, "UTC offset (hours)", "");
+                num(ui, &mut k.latitude, -90.0..=90.0, "Latitude (°)", "");
+                num(ui, &mut k.longitude, -180.0..=180.0, "Longitude (°)", "");
+                num(ui, &mut k.observer_alt, -500.0..=90000.0, "Observer altitude (m)", "");
+                ui.checkbox(&mut k.show_moon, tr("Show the Moon"));
+                ui.checkbox(&mut k.show_stars, tr("Show stars"));
+                ui.checkbox(&mut k.eclipses, tr("Solar eclipses"));
+                num(ui, &mut k.time_lapse_hours, -720.0..=720.0, "Time-lapse over video (hours)", "");
+            }
+        });
+
         section(ui, "Sun", true, |ui| {
             let a = &mut s.sun;
             num(ui, &mut a.elevation, -8.0..=90.0, "Height above the horizon, °", "Below 6° it is sunset.");

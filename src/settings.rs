@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::earth::EarthModel;
 
 macro_rules! named_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident = $label:expr),+ $(,)? }) => {
@@ -158,6 +159,58 @@ impl Default for SunCfg {
     }
 }
 
+/// Date, time and place for the astronomical sky. Longitude is east-positive,
+/// `utc_offset` includes daylight saving time, and `hour` is local decimal time.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkyCfg {
+    /// Calculate the Sun, Moon, stars and eclipses instead of using the manual Sun sliders.
+    /// Video keyframes and `sun_move` are applied after this astronomical baseline.
+    pub automatic: bool,
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    /// Local time in decimal hours, for example 18.5 is 18:30.
+    pub hour: f32,
+    /// UTC offset in hours; negative west of Greenwich.
+    pub utc_offset: f32,
+    /// Geodetic latitude, degrees north.
+    pub latitude: f32,
+    /// Geodetic longitude, degrees east.
+    pub longitude: f32,
+    /// Observer altitude above the selected reference surface, m.
+    pub observer_alt: f32,
+    /// Reference shape used by astronomy, atmosphere and the curved scene.
+    pub earth_model: EarthModel,
+    /// Show the lunar disk, moonlight and occultation. Hiding it disables all three.
+    pub show_moon: bool,
+    pub show_stars: bool,
+    /// Apply solar eclipses while the Moon is visible.
+    pub eclipses: bool,
+    /// Hours of astronomical time elapsed over a video; 0 keeps it fixed.
+    pub time_lapse_hours: f32,
+}
+impl Default for SkyCfg {
+    fn default() -> Self {
+        SkyCfg {
+            automatic: false,
+            year: 2026,
+            month: 12,
+            day: 23,
+            hour: 12.0,
+            utc_offset: 3.0,
+            latitude: 55.7864,
+            longitude: 49.1065,
+            observer_alt: 0.0,
+            earth_model: EarthModel::Ellipsoid,
+            show_moon: true,
+            show_stars: true,
+            eclipses: true,
+            time_lapse_hours: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Atmosphere {
@@ -292,10 +345,12 @@ pub struct Animation {
     pub seconds: f32,
     pub fps: u32,
     /// The camera and the Sun pass through these views at equal intervals. Fewer than two: they stand still.
+    /// With automatic astronomy, these Sun values override the calculated baseline.
     pub keys: Vec<Key>,
     /// Flight around the cloud during the video, degrees.
     pub orbit: f32,
-    /// Change of the height of the Sun during the video, degrees.
+    /// Change of the height of the Sun during the video, degrees. In automatic
+    /// mode this is added to the calculated or keyframed elevation.
     pub sun_move: f32,
     /// Speed of the clouds, m per second of the video, and the direction they move in.
     pub drift: f32,
@@ -320,6 +375,7 @@ impl Default for Animation {
 pub struct Settings {
     pub layers: Vec<CloudLayer>,
     pub sun: SunCfg,
+    pub sky: SkyCfg,
     pub atmosphere: Atmosphere,
     pub ground: Ground,
     pub camera: Camera,
@@ -332,6 +388,7 @@ impl Default for Settings {
         Settings {
             layers: vec![CloudLayer::default()],
             sun: Default::default(),
+            sky: Default::default(),
             atmosphere: Default::default(),
             ground: Default::default(),
             camera: Default::default(),
@@ -361,9 +418,22 @@ impl Settings {
     pub fn at(&self, u: f32) -> (Settings, [f32; 2]) {
         let mut s = self.clone();
         let a = &self.animation;
+        // Automatic astronomy supplies the baseline first. Video keyframes are
+        // absolute Sun overrides, and `sun_move` is applied afterwards, so the
+        // existing video controls remain useful in automatic mode too.
+        if s.sky.automatic {
+            let hours = s.sky.time_lapse_hours * u;
+            if hours != 0.0 {
+                crate::astronomy::advance_sky(&mut s.sky, hours);
+            }
+            crate::astronomy::resolve_settings(&mut s);
+        }
         let n = a.keys.len();
         if n == 1 {
-            s.camera = a.keys[0].camera.clone();
+            let key = &a.keys[0];
+            s.camera = key.camera.clone();
+            s.sun.elevation = key.sun_elevation;
+            s.sun.azimuth = key.sun_azimuth;
         }
         if n > 1 {
             let x = u.clamp(0.0, 1.0) * (n - 1) as f32;
@@ -464,6 +534,16 @@ impl Settings {
         lim(&mut a.angular_diameter, 0.04, 30.0);
         lim(&mut a.intensity, 0.0, 1e4);
         rgb(&mut a.color, 100.0);
+        let k = &mut self.sky;
+        k.year = k.year.clamp(1, 9999);
+        k.month = k.month.clamp(1, 12);
+        lim(&mut k.hour, 0.0, 24.0);
+        lim(&mut k.utc_offset, -14.0, 14.0);
+        lim(&mut k.latitude, -90.0, 90.0);
+        lim(&mut k.longitude, -180.0, 180.0);
+        lim(&mut k.observer_alt, -500.0, 90_000.0);
+        lim(&mut k.time_lapse_hours, -720.0, 720.0);
+        crate::astronomy::normalize_sky(k);
         let a = &mut self.atmosphere;
         lim(&mut a.rayleigh, 0.0, 100.0);
         lim(&mut a.haze, 0.0, 1000.0);
@@ -690,6 +770,105 @@ mod tests {
         n.post.ev = f32::INFINITY;
         n.sanitize();
         assert!(n.camera.yaw.is_finite() && n.post.ev == 30.0 && n == n.clone());
+    }
+
+    #[test]
+    fn astronomy_settings_round_trip_and_time_lapse() {
+        let mut s = Settings::default();
+        s.sky = SkyCfg {
+            automatic: true,
+            year: 2024,
+            month: 12,
+            day: 31,
+            hour: 23.5,
+            utc_offset: 3.0,
+            latitude: 55.7864,
+            longitude: 49.1065,
+            time_lapse_hours: 2.0,
+            ..Default::default()
+        };
+        let parsed = Settings::parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(parsed.sky, s.sky);
+        let (start, _) = s.at(0.0);
+        let (end, _) = s.at(1.0);
+        assert_eq!((start.sky.year, start.sky.month, start.sky.day, start.sky.hour), (2024, 12, 31, 23.5));
+        assert_eq!((end.sky.year, end.sky.month, end.sky.day, end.sky.hour), (2025, 1, 1, 1.5));
+        let expected = crate::astronomy::calculate(&end.sky).unwrap();
+        assert!((end.sun.elevation - expected.sun.altitude).abs() < 1e-5);
+        assert!((end.sun.azimuth - expected.sun.azimuth).abs() < 1e-5);
+    }
+
+    #[test]
+    fn single_key_applies_camera_and_sun() {
+        let mut s = Settings::default();
+        s.animation.keys = vec![Key {
+            camera: Camera { x: 12.0, yaw: 34.0, ..Default::default() },
+            sun_elevation: 20.0,
+            sun_azimuth: 40.0,
+        }];
+        s.animation.sun_move = 5.0;
+        let (start, _) = s.at(0.0);
+        assert_eq!((start.camera.x, start.camera.yaw), (12.0, 34.0));
+        assert_eq!((start.sun.elevation, start.sun.azimuth), (20.0, 40.0));
+        let (end, _) = s.at(1.0);
+        assert!((end.sun.elevation - 25.0).abs() < 1e-5);
+        assert_eq!(end.sun.azimuth, 40.0);
+    }
+
+    #[test]
+    fn automatic_astronomy_allows_keyframe_sun_overrides() {
+        let mut s = Settings::default();
+        s.sky = SkyCfg {
+            automatic: true,
+            year: 2026,
+            month: 6,
+            day: 21,
+            hour: 12.0,
+            utc_offset: 3.0,
+            latitude: 55.7864,
+            longitude: 49.1065,
+            time_lapse_hours: 2.0,
+            ..Default::default()
+        };
+        s.animation.sun_move = 5.0;
+        s.animation.keys = vec![
+            Key { camera: Camera::default(), sun_elevation: 20.0, sun_azimuth: 30.0 },
+            Key { camera: Camera::default(), sun_elevation: 40.0, sun_azimuth: 50.0 },
+        ];
+        let (start, _) = s.at(0.0);
+        assert!((start.sun.elevation - 20.0).abs() < 1e-5);
+        assert!((start.sun.azimuth - 30.0).abs() < 1e-5);
+        let (end, _) = s.at(1.0);
+        assert!((end.sun.elevation - 45.0).abs() < 1e-5);
+        assert!((end.sun.azimuth - 50.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn automatic_astronomy_applies_sun_move_to_calculated_sun() {
+        let mut s = Settings::default();
+        s.sky = SkyCfg {
+            automatic: true,
+            year: 2026,
+            month: 6,
+            day: 21,
+            hour: 12.0,
+            utc_offset: 3.0,
+            latitude: 55.7864,
+            longitude: 49.1065,
+            time_lapse_hours: 2.0,
+            ..Default::default()
+        };
+        s.animation.sun_move = 10.0;
+        let (start, _) = s.at(0.0);
+        let expected_start = crate::astronomy::calculate(&s.sky).unwrap();
+        assert!((start.sun.elevation - expected_start.sun.altitude).abs() < 1e-5);
+        assert!((start.sun.azimuth - expected_start.sun.azimuth).abs() < 1e-5);
+        let (end, _) = s.at(1.0);
+        let mut end_sky = s.sky.clone();
+        crate::astronomy::advance_sky(&mut end_sky, 2.0);
+        let expected_end = crate::astronomy::calculate(&end_sky).unwrap();
+        assert!((end.sun.elevation - (expected_end.sun.altitude + 10.0)).abs() < 1e-4);
+        assert!((end.sun.azimuth - expected_end.sun.azimuth).abs() < 1e-5);
     }
 
     #[test]

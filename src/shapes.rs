@@ -1,5 +1,6 @@
 //! Procedural cloud shapes. The macro shape is a pseudo-SDF in meters; on top of it come fractal
 //! billows (inverted Worley noise), softened edges and wisps.
+use crate::earth::EarthFrame;
 use crate::noise::{lerp, smoothstep, Field};
 use crate::rng::Rng;
 use crate::settings::{CloudKind, CloudLayer};
@@ -23,6 +24,11 @@ pub struct Shape {
     f: Field,
     smooth: f32,
     wind: Vec3,
+    pub(crate) earth: Option<EarthFrame>,
+    /// Conservative vertical expansion needed by the curved reference surface.
+    curvature_margin: f32,
+    /// Mid-height in the original height-above-surface coordinates.
+    pub(crate) mid_alt: f32,
 }
 
 /// One convective cloud: towers of spheres with smaller spheres growing on their surface.
@@ -180,6 +186,76 @@ impl Shape {
             f: Field { dom: (size.x, size.z), seed: l.seed.wrapping_mul(0x9E3779B1) },
             smooth: l.billow_size * 0.28,
             wind,
+            earth: None,
+            curvature_margin: 0.0,
+            mid_alt: origin.y + size.y * 0.5,
+        }
+    }
+
+    /// Build the same procedural shape on the selected curved reference
+    /// surface.  The density is evaluated in height-above-surface coordinates,
+    /// while the voxel grid itself stores the resulting curved cloud.
+    ///
+    /// Repeating layers stay in their original periodic tangent frame.  A
+    /// non-periodic Earth surface cannot be represented by one repeating
+    /// tile: curving that tile would repeat a height patch instead of following
+    /// the Earth.  Non-repeating shapes use the selected surface.
+    pub fn with_earth(l: &CloudLayer, earth: &EarthFrame) -> Self {
+        let mut s = Self::new(l);
+        if s.repeat {
+            return s;
+        }
+        let (x0, z0) = (s.origin.x, s.origin.z);
+        let (dx, dz) = (s.size.x, s.size.z);
+        let mut min_f = f32::INFINITY;
+        let mut max_f = f32::NEG_INFINITY;
+        // The surface is smooth and nearly quadratic.  A grid also covers
+        // geoid undulations whose extrema are not at the corners.
+        for iy in 0..=8 {
+            for ix in 0..=8 {
+                let x = x0 + dx * ix as f32 / 8.0;
+                let z = z0 + dz * iy as f32 / 8.0;
+                let f = earth.surface_y(x as f64, z as f64) as f32;
+                min_f = min_f.min(f);
+                max_f = max_f.max(f);
+            }
+        }
+        if !min_f.is_finite() || !max_f.is_finite() {
+            min_f = 0.0;
+            max_f = 0.0;
+        }
+        s.curvature_margin = (max_f - min_f).max(0.0);
+        s.origin.y += min_f;
+        s.size.y += s.curvature_margin;
+        s.earth = Some(earth.clone());
+        s
+    }
+
+    /// Convert a point in the curved voxel grid to the original
+    /// height-above-surface shape coordinates.
+    pub(crate) fn to_shape(&self, p: Vec3) -> Vec3 {
+        if let Some(e) = &self.earth {
+            p + Vec3::Y * (-e.surface_y(p.x as f64, p.z as f64)) as f32
+        } else {
+            p
+        }
+    }
+
+    /// Convert an original shape point to the curved voxel grid.
+    fn to_world(&self, p: Vec3) -> Vec3 {
+        if let Some(e) = &self.earth {
+            p + Vec3::Y * e.surface_y(p.x as f64, p.z as f64) as f32
+        } else {
+            p
+        }
+    }
+
+    /// Conservative bounds of a primitive after curvature is applied.
+    pub(crate) fn bin_prim(&self, p: Prim) -> (Vec3, Vec3) {
+        if self.earth.is_some() {
+            (self.to_world(p.c), p.r + Vec3::new(0.0, self.curvature_margin, 0.0))
+        } else {
+            (p.c, p.r)
         }
     }
 
@@ -204,7 +280,8 @@ impl Shape {
     /// Keeps only the primitives that can affect the block; false means the block is certainly empty.
     pub fn cull(&self, mid: Vec3, half_diag: f32, cand: &mut Vec<Prim>) -> bool {
         // Warping is nearly constant within a block: shift the center and keep a margin for its gradient.
-        let mid = mid + self.warp(mid);
+        // For a curved layer, culling is performed in the original shape frame.
+        let mid = self.to_shape(mid) + self.warp(self.to_shape(mid));
         let reach = half_diag * (1.0 + 2.5 * self.l.warp);
         let dist = |q: &Prim| {
             // Lower and upper distance bounds (for an ellipsoid, from its extreme radii).
@@ -299,6 +376,7 @@ impl Shape {
 
     /// Density 0..1 at a point (world meters).
     pub fn density(&self, p: Vec3, cand: &[Prim]) -> f32 {
+        let p = self.to_shape(p);
         let l = &self.l;
         if l.kind == CloudKind::Cirrus {
             return self.cirrus(p);
@@ -402,6 +480,18 @@ mod tests {
                 assert!(d < 0.02, "{kind:?}: {d} at {u}");
             }
         }
+    }
+
+    #[test]
+    fn repeating_layers_keep_periodic_tangent_geometry() {
+        let l = CloudLayer { repeat: true, ..CloudLayer::of(CloudKind::Stratocumulus) };
+        let flat = Shape::new(&l);
+        let earth = EarthFrame::new(55.8, 49.1, crate::earth::EarthModel::Geoid);
+        let curved = Shape::with_earth(&l, &earth);
+        assert!(curved.repeat);
+        assert!(curved.earth.is_none());
+        assert_eq!(curved.origin, flat.origin);
+        assert_eq!(curved.size, flat.size);
     }
 
     #[test]

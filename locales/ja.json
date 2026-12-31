@@ -236,5 +236,22 @@
   "Building clouds {}%": "雲を作成中 {}%",
   "{} / {} samples": "{} / {} サンプル",
   "Realtime: {}×{}, {} frames per second, {} passes": "リアルタイム：{}×{}、{} fps、{} パス",
-  "Stopped. To continue, create the video again with the same settings and file name.": "停止しました。続けるには、同じ設定とファイル名でもう一度動画を作成してください。"
+  "Stopped. To continue, create the video again with the same settings and file name.": "停止しました。続けるには、同じ設定とファイル名でもう一度動画を作成してください。",
+  "Astronomy": "天文",
+  "Calculate from date, time and place": "日付、時刻、場所から計算",
+  "Year": "年",
+  "Month": "月",
+  "Day": "日",
+  "Local hour": "現地時刻（時間）",
+  "UTC offset (hours)": "UTC オフセット（時間）",
+  "Latitude (°)": "緯度 (°)",
+  "Longitude (°)": "経度 (°)",
+  "Observer altitude (m)": "観測者の高度（m）",
+  "Show the Moon": "月を表示",
+  "Show stars": "星を表示",
+  "Solar eclipses": "太陽食",
+  "Time-lapse over video (hours)": "動画のタイムラプス（時間）",
+  "Earth model": "地球モデル",
+  "WGS-84 ellipsoid": "WGS-84 楕円体",
+  "EGM2008 geoid": "EGM2008 ジオイド"
 }

@@ -1,10 +1,10 @@
 //! Fast approximate renderer for the realtime mode and quick videos: ray marching instead of path tracing.
 //! Sunlight and skylight inside the clouds come from a coarse grid of optical depths, and multiple scattering
 //! from a formula fitted to the path tracer. Runs on the CPU or on the GPU (`live.wgsl`) with the same result.
-use crate::atmosphere::{Atmosphere, AIR};
+use crate::atmosphere::{Atmosphere, DirectionalLight, AIR};
 use crate::gpu::{self, scene_data, Gpu};
 use crate::noise::lerp;
-use crate::render::{ground_hit, Hdr, Scene};
+use crate::render::{Hdr, Scene};
 use crate::settings::{Device, GroundKind, Projection, Quality};
 use crate::volume::Volume;
 use glam::{IVec3, Vec2, Vec3, Vec4};
@@ -28,10 +28,13 @@ struct Grid {
     /// Extinction with the forward peak left out, 1/m.
     sigma: f32,
     data: Vec<Vec4>,
+    moon: Option<Vec3>,
+    /// Optical depth towards the Moon for every cell.
+    moon_tau: Vec<f32>,
 }
 
 impl Grid {
-    fn new(vol: &Arc<Volume>, sun: Vec3) -> Grid {
+    fn new(vol: &Arc<Volume>, sun: Vec3, moon: Option<Vec3>) -> Grid {
         let v = vol.clone();
         let dims = v.dims * 2;
         let (nx, ny, nz) = (dims.x as usize, dims.y as usize, dims.z as usize);
@@ -40,6 +43,8 @@ impl Grid {
             cell: v.brick * 0.5,
             sigma: v.sigma * v.phase[1].sigma_scale,
             data: vec![Vec4::ZERO; nx * ny * nz],
+            moon: None,
+            moon_tau: vec![0.0; nx * ny * nz],
             vol: v,
         };
         let v = &g.vol;
@@ -66,11 +71,15 @@ impl Grid {
             }
         }
         g.light(sun);
+        if let Some(direction) = moon {
+            g.moon = Some(direction);
+            g.light_moon(direction);
+        }
         g
     }
 
-    /// Optical depth towards the Sun for every cell.
-    fn light(&mut self, sun: Vec3) {
+    /// Optical depth towards a directional source for every cell.
+    fn tau(&self, sun: Vec3) -> Vec<f32> {
         let (nx, nz) = (self.dims.x as usize, self.dims.z as usize);
         let top = self.dims.y as f32;
         let tau: Vec<f32> = (0..self.data.len())
@@ -92,12 +101,31 @@ impl Grid {
                 sum * self.sigma * self.cell
             })
             .collect();
+        tau
+    }
+
+    /// Optical depth towards the Sun for every cell.
+    fn light(&mut self, sun: Vec3) {
+        let tau = self.tau(sun);
         self.data.iter_mut().zip(tau).for_each(|(d, t)| d.x = t);
+    }
+
+    fn light_moon(&mut self, moon: Vec3) {
+        self.moon_tau = self.tau(moon);
     }
 
     /// Interpolated value at a point in cells.
     #[inline(always)]
     fn cell_at(&self, q: Vec3) -> Vec4 {
+        self.interpolate(q, false)
+    }
+
+    #[inline(always)]
+    fn moon_cell_at(&self, q: Vec3) -> f32 {
+        self.interpolate(q, true).x
+    }
+
+    fn interpolate(&self, q: Vec3, moon: bool) -> Vec4 {
         let q = q - 0.5;
         let i = q.floor();
         let f = q - i;
@@ -107,7 +135,10 @@ impl Grid {
         let (z0, z1) = (ax(i.z, self.dims.z), ax(i.z + 1, self.dims.z));
         let y = |a: i32| a.clamp(0, self.dims.y - 1) as usize;
         let (nx, nz) = (self.dims.x as usize, self.dims.z as usize);
-        let g = |x: usize, y: usize, z: usize| self.data[(y * nz + z) * nx + x];
+        let g = |x: usize, y: usize, z: usize| {
+            let i = (y * nz + z) * nx + x;
+            if moon { Vec4::new(self.moon_tau[i], 0.0, 0.0, 0.0) } else { self.data[i] }
+        };
         let s = |y: usize| g(x0, y, z0).lerp(g(x1, y, z0), f.x).lerp(g(x0, y, z1).lerp(g(x1, y, z1), f.x), f.z);
         s(y(i.y)).lerp(s(y(i.y + 1)), f.y)
     }
@@ -133,6 +164,18 @@ impl Grid {
             }
         }
         out
+    }
+
+    /// Optical depth towards the Moon, using the same grid interpolation as sunlight.
+    fn moon_depth(&self, p: Vec3) -> f32 {
+        let Some(sun) = self.moon else { return 0.0 };
+        let q = (p - self.vol.origin) / self.cell;
+        let hi = self.dims.as_vec3();
+        let side = self.vol.repeat || q.x >= 0.0 && q.z >= 0.0 && q.x <= hi.x && q.z <= hi.z;
+        if q.y >= 0.0 && q.y <= hi.y && side {
+            return self.moon_cell_at(q);
+        }
+        self.cross(q, sun).map_or(0.0, |(t, _)| self.moon_cell_at(q + sun * t))
     }
 
     /// Where a ray enters and leaves the box, in cells.
@@ -180,6 +223,26 @@ const MANY: (f32, f32) = (3.08, 0.36);
 const SKY: (f32, f32) = (0.28, 0.0026);
 const THICK: f32 = 0.24;
 
+/// Approximate renderer's two-source version of `source`. The multiple
+/// scattering fit is the same as for sunlight, with the Moon's own optical depth.
+#[inline(always)]
+fn source_with_moon(
+    t: Vec3,
+    moon_t: f32,
+    phase: f32,
+    moon_phase: f32,
+    sun: Vec3,
+    moon: Vec3,
+    up: Vec3,
+    down: Vec3,
+) -> Vec3 {
+    let mut out = source(t, phase, sun, up, down);
+    let thick = 1.0 - (-THICK * (moon_t + t.y + t.z)).exp();
+    let many = MANY.0 * thick / (4.0 * PI * (1.0 + MANY.1 * moon_t));
+    out += moon * (moon_phase * (-moon_t).exp() + many);
+    out
+}
+
 fn noise(x: u32, y: u32, i: u32) -> f32 {
     let mut h = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841) ^ i.wrapping_mul(0xCB1A_B31F);
     h = (h ^ (h >> 16)).wrapping_mul(0x7FEB_352D);
@@ -191,6 +254,7 @@ struct Card {
     gpu: Arc<Gpu>,
     vols: Vec<Arc<Volume>>,
     sun: Vec3,
+    moon: Option<Vec3>,
     air: Option<Arc<Atmosphere>>,
     heap: Option<wgpu::Buffer>,
     light: Option<wgpu::Buffer>,
@@ -201,6 +265,7 @@ struct Card {
 pub struct Live {
     grids: Vec<Grid>,
     sun: Vec3,
+    moon: Option<Vec3>,
     sky: Option<(Arc<Atmosphere>, Vec3, Vec3)>,
     card: Option<Card>,
     /// Share of the rows given to the CPU when both work.
@@ -213,13 +278,23 @@ pub struct Live {
 impl Live {
     fn prepare(&mut self, sc: &Scene, index: u32) -> View {
         let sun = sc.atm.sun_dir;
+        let moon = sc.moon_light().map(|light| light.direction);
         let same = self.grids.len() == sc.vols.len() && self.grids.iter().zip(&sc.vols).all(|(g, v)| Arc::ptr_eq(&g.vol, v));
         if !same {
-            self.grids = sc.vols.iter().map(|v| Grid::new(v, sun)).collect();
-        } else if self.sun != sun {
-            self.grids.iter_mut().for_each(|g| g.light(sun));
+            self.grids = sc.vols.iter().map(|v| Grid::new(v, sun, moon)).collect();
+        } else if self.sun != sun || self.moon != moon {
+            self.grids.iter_mut().for_each(|g| {
+                g.light(sun);
+                g.moon = moon;
+                if let Some(direction) = moon {
+                    g.light_moon(direction);
+                } else {
+                    g.moon_tau.fill(0.0);
+                }
+            });
         }
         self.sun = sun;
+        self.moon = moon;
         if !self.sky.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &sc.atm)) {
             let mean = |s: f32| {
                 let n = 256;
@@ -242,10 +317,39 @@ impl Live {
             .flat_map_iter(|i| {
                 let (x, y) = ((i % columns.0 * COL) as f32, (i / columns.0 * COL) as f32);
                 let d = sc.camera_ray(x, y).unwrap_or(sc.basis.z_axis);
-                let o = sc.pos - sc.drift;
+                let atmosphere_d = sc.atmosphere_direction(sc.pos, d);
+                let atmosphere_sun = sc.atmosphere_direction(sc.pos, sc.atm.sun_dir);
+                let atmosphere_moon = sc.moon_light().map(|mut light| {
+                    light.direction = sc.atmosphere_direction(sc.pos, light.direction);
+                    light
+                });
+                let o = sc.pos - sc.drift_vector();
                 let god = sc.s.atmosphere.god_rays;
-                let lit = |km: f32| if god && km * 1000.0 < FAR { (-self.depths(o + d * (km * 1000.0)).x).exp() } else { 1.0 };
-                sc.atm.column(sc.pos.y * 1e-3, d, lit).map(|(t, l)| [t.extend(0.0), l.extend(0.0)])
+                let lit = |km: f32| {
+                    if god && km * 1000.0 < FAR {
+                        (-self.depths(o + d * (km * 1000.0)).x).exp()
+                    } else {
+                        1.0
+                    }
+                };
+                let moon_lit = |km: f32| {
+                    if god && km * 1000.0 < FAR {
+                        (-self.moon_depth(o + d * (km * 1000.0))).exp()
+                    } else {
+                        1.0
+                    }
+                };
+                sc.atm
+                    .column_with_lights_dirs(
+                        sc.height_km(sc.pos),
+                        atmosphere_d,
+                        atmosphere_sun,
+                        Some((sc.pos, d)),
+                        lit,
+                        atmosphere_moon,
+                        moon_lit,
+                    )
+                    .map(|(t, l)| [t.extend(0.0), l.extend(0.0)])
             })
             .collect();
         let angle = match sc.s.camera.projection {
@@ -343,13 +447,19 @@ impl Live {
         self.grids.iter().map(|g| g.depths(p, self.sun)).sum()
     }
 
+    fn moon_depth(&self, p: Vec3) -> f32 {
+        self.grids.iter().map(|g| g.moon_depth(p)).sum()
+    }
+
     fn pixel(&self, sc: &Scene, v: &View, x: usize, y: usize) -> Vec4 {
         let (px, py) = (x as f32 + v.jitter.x, y as f32 + v.jitter.y);
         let Some(d) = sc.camera_ray(px, py) else { return Vec4::ZERO };
         let far = sc.max_dist.min(FAR);
-        let land = ground_hit(sc.pos, d);
+        // `ground_hit` and `end` are both in meters.  Kilometers are used
+        // only at the atmospheric lookup boundary below.
+        let land = sc.earth.ground_hit(sc.pos, d);
         let end = land.unwrap_or(far).min(far);
-        let o = sc.pos - sc.drift;
+        let o = sc.pos - sc.drift_vector();
         let jit = noise(x as u32, y as u32, v.index);
 
         // Clouds: light, transmittance and the mean distance of every volume.
@@ -358,6 +468,9 @@ impl Live {
         for (g, part) in self.grids.iter().zip(&mut parts) {
             let vol = &g.vol;
             let phase = vol.phase[1].eval(d.dot(self.sun));
+            let moon_light = sc.moon_light();
+            let moon_dir = moon_light.map(|light| light.direction);
+            let moon_phase = moon_dir.map(|direction| vol.phase[1].eval(d.dot(direction)));
             let (mut tr, mut l, mut at, mut sun) = (1.0f32, Vec3::ZERO, 0.0f32, None);
             let mut steps = 0;
             vol.walk(o, d, 0.0, end, |b, c, ta, tb| {
@@ -375,14 +488,23 @@ impl Live {
                         continue;
                     }
                     steps += 1;
-                    let e = *sun.get_or_insert_with(|| sc.atm.sun_at(p.y));
+                    let e = *sun.get_or_insert_with(|| sc.sun_at(p));
+                    let moon_e = moon_light.map_or(Vec3::ZERO, |light| sc.light_at(p, &light));
                     // Small details near the point, the rest from the grid.
                     let near = g.cell * 0.9;
                     let fine: f32 = [0.12, 0.42, 0.8].iter().map(|k| vol.at(p + self.sun * (near * k))).zip([0.25, 0.35, 0.4]).map(|(a, b)| a * b).sum();
                     let mut dep = self.depths(p);
                     let far = self.depths(p + self.sun * near).x;
                     dep.x = far + fine * g.sigma * near;
-                    let s = source(dep, phase, e, v.up, v.down) * vol.albedo;
+                    let moon_dep = moon_dir.map_or(0.0, |direction| {
+                        let fine: f32 = [0.12, 0.42, 0.8].iter().map(|k| vol.at(p + direction * (near * k))).zip([0.25, 0.35, 0.4]).map(|(a, b)| a * b).sum();
+                        self.moon_depth(p + direction * near) + fine * g.sigma * near
+                    });
+                    let s = if let (Some(_), Some(mp)) = (moon_light, moon_phase) {
+                        source_with_moon(dep, moon_dep, phase, mp, e, moon_e, v.up, v.down)
+                    } else {
+                        source(dep, phase, e, v.up, v.down)
+                    } * vol.albedo;
                     let q = 1.0 - (-g.sigma * den * ds).exp();
                     l += s * (tr * q);
                     at += t * (tr * q);
@@ -417,8 +539,7 @@ impl Live {
             let (ta, la) = self.air(v, px, py, land.map_or(1200.0, |t| t * 1e-3));
             let back = match land {
                 Some(t) => ta * self.ground(sc, v, d, t),
-                None if sc.s.sun.show_disk => ta * sc.atm.disk(d),
-                None => Vec3::ZERO,
+                None => ta * sc.celestial(d),
             };
             l += (back + la) * tr;
         }
@@ -426,13 +547,14 @@ impl Live {
     }
 
     /// Clouds in the water: a rough march through the grids. Returns light and transmittance.
-    fn mirror(&self, v: &View, p: Vec3, d: Vec3, e: Vec3) -> (Vec3, f32) {
+    fn mirror(&self, v: &View, p: Vec3, d: Vec3, e: Vec3, moon_light: Option<DirectionalLight>, moon_e: Vec3) -> (Vec3, f32) {
         let (mut l, mut tr) = (Vec3::ZERO, 1.0f32);
         for g in &self.grids {
             let q = (p - g.vol.origin) / g.cell;
             let Some((a, b)) = g.cross(q, d) else { continue };
             let ds = ((b - a) / 12.0).clamp(1.0, 6.0);
             let phase = g.vol.phase[1].eval(d.dot(self.sun));
+            let moon_phase = moon_light.map(|light| g.vol.phase[1].eval(d.dot(light.direction)));
             for k in 0..12 {
                 let t = a + (k as f32 + 0.5) * ds;
                 if t > b {
@@ -440,7 +562,12 @@ impl Live {
                 }
                 let c = g.cell_at(q + d * t);
                 let k = 1.0 - (-c.w * g.sigma * g.cell * ds).exp();
-                l += source(c.truncate(), phase, e, v.up, v.down) * (tr * k);
+                let src = if let (Some(_), Some(mp)) = (moon_light, moon_phase) {
+                    source_with_moon(c.truncate(), g.moon_depth(p + d * (t * g.cell)), phase, mp, e, moon_e, v.up, v.down)
+                } else {
+                    source(c.truncate(), phase, e, v.up, v.down)
+                };
+                l += src * (tr * k);
                 tr *= 1.0 - k;
             }
         }
@@ -449,13 +576,22 @@ impl Live {
 
     fn ground(&self, sc: &Scene, v: &View, d: Vec3, dist: f32) -> Vec3 {
         let mut p = sc.pos + d * dist;
-        p.y = 0.5;
-        let dep = self.depths(p - sc.drift);
+        p.y = sc.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
+        let dep = self.depths(p - sc.drift_vector());
         let sun = self.sun;
-        let e = if sun.y > 0.0 { sc.atm.sun_at(0.0) } else { Vec3::ZERO };
+        let normal = sc.earth.normal(p);
+        let sun_cos = sc.earth.zenith_cos(p, sun);
+        let e = if sun_cos > 0.0 { sc.sun_at(p) } else { Vec3::ZERO };
         let lit = (-dep.x).exp();
         // In the shadow of a cloud there is still the light that came through it and from its neighbors.
-        let day = e * (sun.y.max(0.0) / PI * (lit + 0.25 * (1.0 - lit) / (1.0 + 0.05 * dep.x)));
+        let mut day = e * (sun_cos.max(0.0) / PI * (lit + 0.25 * (1.0 - lit) / (1.0 + 0.05 * dep.x)));
+        let moon_light = sc.moon_light();
+        let moon_dir = moon_light.map_or(Vec3::ZERO, |light| light.direction);
+        let moon_cos = sc.earth.zenith_cos(p, moon_dir);
+        let moon_e = moon_light.map_or(Vec3::ZERO, |light| sc.light_at(p, &light));
+        let moon_lit = (-self.moon_depth(p - sc.drift_vector())).exp();
+        let moon_t = self.moon_depth(p - sc.drift_vector());
+        day += moon_e * (moon_cos.max(0.0) / PI * (moon_lit + 0.25 * (1.0 - moon_lit) / (1.0 + 0.05 * moon_t)));
         let sky = v.up / (1.0 + 0.02 * dep.y);
         let g = &sc.s.ground;
         if g.kind == GroundKind::Land {
@@ -463,7 +599,7 @@ impl Live {
         }
         let mut s2 = (0.003 + 0.00512 * g.wind) * 0.5;
         let (mut sx, mut sz) = (0.0, 0.0);
-        let foot = dist * v.spread / (-d.y).max(0.02);
+        let foot = dist * v.spread / (-d.dot(normal)).max(0.02);
         for (i, (size, share)) in WAVES.iter().enumerate() {
             let seen = 1.0 - crate::noise::smoothstep(size * 0.15, size * 0.6, foot);
             if seen <= 0.0 {
@@ -475,22 +611,37 @@ impl Live {
             sz += sc.noise.perlin(p, *size, 70 + i as u32) * a;
             s2 *= 1.0 - share * seen * seen * 0.8;
         }
-        let n = Vec3::new(-sx, 1.0, -sz).normalize();
+        let (tx, tz) = sc.earth.surface_tangents(p);
+        let n = (normal - tx * sx - tz * sz).normalize();
         let fresnel = |c: f32| 0.02 + 0.98 * (1.0 - c).powi(5);
         let c = (-d.dot(n)).max(0.02);
         let mut r = d + n * (2.0 * c);
-        // Waves too small to see still turn the reflection upwards.
-        r.y = r.y.abs() + s2.sqrt() * 0.7;
+        // Waves too small to see still turn the reflection upwards, relative
+        // to the curved surface normal rather than a flat tangent basis.
+        if r.dot(normal) < 0.0 {
+            r -= normal * (2.0 * r.dot(normal));
+        }
+        r += normal * (s2.sqrt() * 0.7);
         let f = fresnel(c) / (1.0 + 6.0 * s2.sqrt());
         let water = Vec3::from(g.water_color);
         let r = r.normalize();
-        let (cloud, through) = self.mirror(v, p - sc.drift, r, e);
-        let mut l = (sc.atm.env(r) * through + cloud) * f + water * (sky + day) * (1.0 - f);
+        let (cloud, through) = self.mirror(v, p - sc.drift_vector(), r, e, moon_light, moon_e);
+        let mut l = (sc.env_at(p, r) * through + cloud) * f + water * (sky + day) * (1.0 - f);
         let hv = (sun - d).normalize();
-        if hv.y > 0.05 {
-            let (hx, hz) = (-hv.x / hv.y - sx, -hv.z / hv.y - sz);
+        if hv.dot(normal) > 0.05 {
+            let hv_up = hv.dot(normal);
+            let (hx, hz) = (-hv.dot(tx) / hv_up - sx, -hv.dot(tz) / hv_up - sz);
             let pd = (-(hx * hx + hz * hz) / (2.0 * s2)).exp() / (TAU * s2);
-            l += e * (lit * fresnel(hv.dot(sun).max(0.0)) * pd / (4.0 * hv.y.powi(4) * (-d.y).max(0.03)));
+            l += e * (lit * fresnel(hv.dot(sun).max(0.0)) * pd / (4.0 * hv_up.powi(4) * (-d.dot(normal)).max(0.03)));
+        }
+        if let Some(light) = moon_light {
+            let hv = (light.direction - d).normalize();
+            if hv.dot(normal) > 0.05 && moon_lit > 0.0 {
+                let hv_up = hv.dot(normal);
+                let (hx, hz) = (-hv.dot(tx) / hv_up - sx, -hv.dot(tz) / hv_up - sz);
+                let pd = (-(hx * hx + hz * hz) / (2.0 * s2)).exp() / (TAU * s2);
+                l += moon_e * (moon_lit * fresnel(hv.dot(light.direction).max(0.0)) * pd / (4.0 * hv_up.powi(4) * (-d.dot(normal)).max(0.03)));
+            }
         }
         l
     }
@@ -500,16 +651,21 @@ impl Live {
         let pipe = gpu.live()?;
         let (dev, queue) = gpu.device();
         if !card.as_ref().is_some_and(|c| Arc::ptr_eq(&c.gpu, gpu)) {
-            *card = Some(Card { gpu: gpu.clone(), vols: vec![], sun: Vec3::ZERO, air: None, heap: None, light: None });
+            *card = Some(Card { gpu: gpu.clone(), vols: vec![], sun: Vec3::ZERO, moon: None, air: None, heap: None, light: None });
         }
         let card = card.as_mut().unwrap();
         let (params, heap) = scene_data(sc);
         let same = card.vols.len() == sc.vols.len() && card.vols.iter().zip(&sc.vols).all(|(a, b)| Arc::ptr_eq(a, b));
-        if !same || card.light.is_none() || card.sun != self.sun {
-            let all: Vec<Vec4> = self.grids.iter().flat_map(|g| g.data.iter().copied()).collect();
+        if !same || card.light.is_none() || card.sun != self.sun || card.moon != self.moon {
+            let mut all = Vec::new();
+            for g in &self.grids {
+                all.extend(g.data.iter().copied());
+                all.extend(g.moon_tau.iter().map(|t| Vec4::new(*t, 0.0, 0.0, 0.0)));
+            }
             let bytes: Vec<f32> = all.iter().flat_map(|c| c.to_array()).chain([0.0; 4]).collect();
             card.light = Some(gpu.storage("light", bytemuck::cast_slice(&bytes))?);
             card.sun = self.sun;
+            card.moon = self.moon;
         }
         if !same || !card.air.as_ref().is_some_and(|a| Arc::ptr_eq(a, &sc.atm)) {
             card.heap = Some(gpu.storage("tables", bytemuck::cast_slice(&heap))?);
@@ -526,13 +682,15 @@ impl Live {
         let mut at = 0;
         for i in 0..8 {
             let g = self.grids.get(i);
+            let count = g.map_or(0, |g| g.data.len() as u32);
             f.extend(g.map_or([0.0; 4], |g| [g.dims.x as f32, g.dims.y as f32, g.dims.z as f32, g.cell]));
-            f.extend([f32::from_bits(at), g.map_or(0.0, |g| g.sigma), 0.0, 0.0]);
-            at += g.map_or(0, |g| g.data.len() as u32);
+            f.extend([f32::from_bits(at), g.map_or(0.0, |g| g.sigma), f32::from_bits(at + count), 0.0]);
+            at += count * 2;
         }
         f.extend(v.air.iter().flatten().flat_map(|c| c.to_array()));
         let frame = gpu.storage("frame", bytemuck::cast_slice(&f))?;
         let params = gpu.storage("parameters", &params)?;
+        let sky = gpu.storage("sky", &crate::gpu::sky_data(sc))?;
         // Only the size is used here, for `camera_ray`.
         let mut job = [0u32; 24];
         (job[20], job[21]) = (v.w as u32, v.h as u32);
@@ -541,7 +699,7 @@ impl Live {
         let out = gpu.buffer("picture", whole, U::STORAGE | U::COPY_SRC)?;
         let back = gpu.buffer("picture back", size, U::MAP_READ | U::COPY_DST)?;
         let (heap, light) = (card.heap.as_ref().unwrap(), card.light.as_ref().unwrap());
-        let all = [(0, &params), (1, heap), (2, &vox), (3, &job), (8, &frame), (9, light), (10, &out)];
+        let all = [(0, &params), (1, heap), (2, &vox), (3, &job), (8, &frame), (9, light), (10, &out), (11, &sky)];
         let entries: Vec<_> =
             all.iter().map(|(i, b)| wgpu::BindGroupEntry { binding: *i, resource: b.as_entire_binding() }).collect();
         let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {

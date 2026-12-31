@@ -236,5 +236,22 @@
   "Building clouds {}%": "Построение облаков {}%",
   "{} / {} samples": "{} / {} сэмплов",
   "Realtime: {}×{}, {} frames per second, {} passes": "Реальное время: {}×{}, кадров в секунду: {}, проходов: {}",
-  "Stopped. To continue, create the video again with the same settings and file name.": "Остановлено. Чтобы продолжить, создайте видео снова с теми же настройками и именем файла."
+  "Stopped. To continue, create the video again with the same settings and file name.": "Остановлено. Чтобы продолжить, создайте видео снова с теми же настройками и именем файла.",
+  "Astronomy": "Астрономия",
+  "Calculate from date, time and place": "Рассчитать по дате, времени и месту",
+  "Year": "Год",
+  "Month": "Месяц",
+  "Day": "День",
+  "Local hour": "Местное время (часы)",
+  "UTC offset (hours)": "Смещение UTC (часы)",
+  "Latitude (°)": "Широта (°)",
+  "Longitude (°)": "Долгота (°)",
+  "Observer altitude (m)": "Высота наблюдателя (м)",
+  "Show the Moon": "Показывать Луну",
+  "Show stars": "Показывать звёзды",
+  "Solar eclipses": "Солнечные затмения",
+  "Time-lapse over video (hours)": "Ускорение времени в видео (часы)",
+  "Earth model": "Модель Земли",
+  "WGS-84 ellipsoid": "эллипсоид WGS-84",
+  "EGM2008 geoid": "геоид EGM2008"
 }

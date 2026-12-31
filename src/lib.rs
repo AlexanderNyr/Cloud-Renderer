@@ -1,5 +1,7 @@
 //! Offline cloud renderer: volumetric path tracing with a physical atmosphere.
 pub mod atmosphere;
+pub mod astronomy;
+pub mod earth;
 pub mod flight;
 pub mod gpu;
 pub mod i18n;

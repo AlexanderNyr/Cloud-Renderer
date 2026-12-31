@@ -236,7 +236,8 @@ struct Params {
     ozone: [f32; 3],
     mie_e: f32,
     sun_dir: [f32; 3],
-    sun_cos: f32,
+    /// Formerly the unused `sun_cos` slot; reused to keep the GPU layout stable.
+    sun_visibility: f32,
     sun_e: [f32; 3],
     sun_r: f32,
     ground: [f32; 3],
@@ -257,9 +258,36 @@ struct Params {
     ocean: u32,
     trans_at: u32,
     ms_at: u32,
+    moon_ms_at: u32,
     env_at: u32,
     nvol: u32,
+    /// WGSL aligns the following Earth vectors and `array<Vol>` to 16 bytes.
+    pad: [u32; 3],
+    earth_a: [f32; 4],
+    earth_b: [f32; 4],
+    earth_c: [f32; 4],
+    earth_d: [f32; 4],
 }
+/// Fixed-size celestial data shared by the path tracer and the realtime shader.
+/// All vectors are vec4 in WGSL so the Rust and GPU layouts stay identical.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyParams {
+    /// xyz: topocentric direction, w: angular radius.
+    moon_dir: [f32; 4],
+    /// xyz: irradiance above the atmosphere, w: disk radiance gain.
+    moon_light: [f32; 4],
+    /// xyz: direction from the Moon to the observer, w: star PSF sigma.
+    moon_view: [f32; 4],
+    /// xyz: direction from the Moon to the Sun, w: illuminated fraction.
+    moon_sun: [f32; 4],
+    /// show Moon, show stars, eclipses, number of stars.
+    flags: [u32; 4],
+    star_dir: [[f32; 4]; 20],
+    /// Integrated stellar flux, including colour.
+    star_color: [[f32; 4]; 20],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Job {
@@ -404,6 +432,44 @@ impl Gpu {
     }
 }
 
+/// Celestial parameters in the layout declared by `Sky` in `gpu.wgsl`.
+pub(crate) fn sky_data(sc: &Scene) -> Vec<u8> {
+    let mut p = SkyParams::zeroed();
+    if sc.sky.enabled() {
+        let sky = &sc.sky;
+        // Keep the star catalog available when the Moon is hidden, but zero
+        // every lunar parameter. The shaders use these values for lighting,
+        // cloud shadows and occultation as well as for the visible disk.
+        let visible = sky.show_moon;
+        let moon = sc.moon_light();
+        p.moon_dir = if visible {
+            [sky.moon.direction.x, sky.moon.direction.y, sky.moon.direction.z, sky.moon.angular_radius]
+        } else {
+            [0.0; 4]
+        };
+        let irradiance = moon.map_or(glam::Vec3::ZERO, |light| light.irradiance);
+        p.moon_light = [irradiance.x, irradiance.y, irradiance.z, if visible { sky.moon_disk_gain } else { 0.0 }];
+        p.moon_view = [
+            if visible { sky.moon_view.x } else { 0.0 },
+            if visible { sky.moon_view.y } else { 0.0 },
+            if visible { sky.moon_view.z } else { 0.0 },
+            sky.star_sigma,
+        ];
+        p.moon_sun = [
+            if visible { sky.moon_sun.x } else { 0.0 },
+            if visible { sky.moon_sun.y } else { 0.0 },
+            if visible { sky.moon_sun.z } else { 0.0 },
+            if visible { sky.moon_lit } else { 0.0 },
+        ];
+        p.flags = [visible as u32, sky.show_stars as u32, (visible && sc.s.sky.eclipses) as u32, sky.stars.len().min(20) as u32];
+        for (i, star) in sky.stars.iter().take(20).enumerate() {
+            p.star_dir[i] = [star.direction.x, star.direction.y, star.direction.z, 0.0];
+            p.star_color[i] = [star.flux.x, star.flux.y, star.flux.z, 0.0];
+        }
+    }
+    bytemuck::bytes_of(&p).to_vec()
+}
+
 /// The scene as the shaders see it: `Params` followed by the volumes, and the tables.
 pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
     let q = &sc.s.quality;
@@ -420,7 +486,7 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         debug_assert_eq!(v.detail.len(), DT * DT * DT);
         heap.extend(v.detail.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
         vols.push(Vol {
-            origin: (v.origin + sc.drift).into(),
+            origin: (v.origin + sc.drift_vector()).into(),
             voxel: v.voxel,
             dims: v.dims.into(),
             brick: v.brick,
@@ -443,8 +509,12 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         heap.extend(v.iter().flat_map(|c| c.to_array()).map(f32::to_bits));
         at
     };
-    let (trans_at, ms_at, env_at) = (lut(&a.trans), lut(&a.ms), lut(&a.env));
+    let (trans_at, ms_at, moon_ms_at, env_at) = (lut(&a.trans), lut(&a.ms), lut(&a.moon_ms), lut(&a.env));
     let g = &sc.s.ground;
+    let mut earth = sc.earth.shader_coefficients();
+    // earth_d.z is shared with the atmospheric LUTs; the other two lanes
+    // hold the mixed ellipsoid terms.
+    earth[3][2] = a.radius_km as f32;
     let p = Params {
         cam_x: sc.basis.x_axis.into(),
         fov_k: (sc.s.camera.fov.clamp(1.0, 170.0).to_radians() * 0.5).tan(),
@@ -463,7 +533,7 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         ozone: a.ozone.into(),
         mie_e: a.mie_e,
         sun_dir: a.sun_dir.into(),
-        sun_cos: a.sun_cos,
+        sun_visibility: a.sun_visibility,
         sun_e: a.sun_e.into(),
         sun_r: a.sun_r,
         ground: a.ground.into(),
@@ -484,8 +554,14 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         ocean: (g.kind == GroundKind::Ocean) as u32,
         trans_at,
         ms_at,
+        moon_ms_at,
         env_at,
         nvol: vols.len() as u32,
+        pad: [0; 3],
+        earth_a: earth[0],
+        earth_b: earth[1],
+        earth_c: earth[2],
+        earth_d: earth[3],
     };
     let mut bytes = bytemuck::bytes_of(&p).to_vec();
     // The array in the shader must hold at least one element.
@@ -555,6 +631,7 @@ impl Session {
         let tiles_x = film.w.div_ceil(SEG);
         let film_size = (film.w * film.h * size_of::<Px>()) as u64;
         let params = gpu.storage("parameters", &bytes)?;
+        let sky = gpu.storage("sky", &sky_data(sc))?;
         let heap = gpu.storage("tables", bytemuck::cast_slice(&heap))?;
         let vox = gpu.voxels(&sc.vols)?;
         let job = gpu.buffer("job", size_of::<Job>() as u64, U::STORAGE | U::COPY_DST)?;
@@ -577,11 +654,12 @@ impl Session {
         };
         let film_read = gpu.buffer("film back", film_size.min(64 << 20), U::MAP_READ | U::COPY_DST)?;
         let all = [&params, &heap, &vox, &job, &segs, &state, &film_buf, &ctl];
-        let entries: Vec<_> = all
+        let mut entries: Vec<_> = all
             .iter()
             .enumerate()
             .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
             .collect();
+        entries.push(wgpu::BindGroupEntry { binding: 11, resource: sky.as_entire_binding() });
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &gpu.pipeline.get_bind_group_layout(0),
@@ -847,11 +925,68 @@ mod tests {
         let v = same!(Job: ranges, total, events, seed, run, w, h, per_pass, tiles_x);
         assert_eq!(v, (9, size_of::<Job>()));
         same!(Params: cam_x, fov_k, cam_y, max_dist, cam_z, projection, pos, clamp_at, ray, mie_s, ozone, mie_e, sun_dir,
-            sun_cos, sun_e, sun_r, ground, ms_gain, water, wind, mie_h, mie_g, variation, waves, exact_orders,
-            diffuse_order, max_bounces, steps, god_rays, transparent, show_disk, ocean, trans_at, ms_at, env_at, nvol);
+            sun_visibility, sun_e, sun_r, ground, ms_gain, water, wind, mie_h, mie_g, variation, waves, exact_orders,
+            diffuse_order, max_bounces, steps, god_rays, transparent, show_disk, ocean, trans_at, ms_at, moon_ms_at, env_at, nvol,
+            earth_a, earth_b, earth_c, earth_d);
+        let sky = get("Sky");
+        assert_eq!(sky.1, size_of::<SkyParams>());
+        for (name, expected) in [
+            ("moon_dir", offset_of!(SkyParams, moon_dir)),
+            ("moon_light", offset_of!(SkyParams, moon_light)),
+            ("moon_view", offset_of!(SkyParams, moon_view)),
+            ("moon_sun", offset_of!(SkyParams, moon_sun)),
+            ("flags", offset_of!(SkyParams, flags)),
+            ("star_dir", offset_of!(SkyParams, star_dir)),
+            ("star_color", offset_of!(SkyParams, star_color)),
+        ] {
+            assert_eq!(sky.0.iter().find(|f| f.0 == name).unwrap().1, expected, "Sky.{name}");
+        }
         // The volumes follow the parameters directly.
         assert_eq!(get("Params").0.last().unwrap(), &("vols".to_string(), size_of::<Params>()));
         assert_eq!(get("Slot").1 as u64, SLOT);
+    }
+
+    #[test]
+    fn sky_parameters_hide_all_moon_data() {
+        use crate::render::{Cache, Progress};
+        use crate::settings::{Device, Settings};
+
+        let mut s = Settings { layers: vec![], ..Default::default() };
+        s.quality.device = Device::Cpu;
+        let mut cache = Cache::default();
+        cache.quick = true;
+        let mut sc = Scene::build(&s, &mut cache, &Progress::default()).unwrap();
+        sc.sky.jd_utc = crate::astronomy::J2000;
+        sc.sky.jd_tt = crate::astronomy::J2000;
+        sc.sky.show_moon = true;
+        sc.sky.show_stars = true;
+        sc.sky.moon.direction = glam::Vec3::Z;
+        sc.sky.moon.angular_radius = 0.01;
+        sc.sky.moon_full_irradiance = 1.0;
+        sc.sky.moon_phase_law = 1.0;
+        sc.sky.moon_disk_gain = 1.0;
+        sc.sky.moon_view = glam::Vec3::Y;
+        sc.sky.moon_sun = glam::Vec3::Y;
+        sc.s.sky.automatic = true;
+        sc.s.sky.show_moon = true;
+        sc.s.sky.eclipses = true;
+        let read = |sc: &Scene| {
+            let bytes = sky_data(sc);
+            bytemuck::pod_read_unaligned::<SkyParams>(&bytes)
+        };
+
+        let p = read(&sc);
+        assert_eq!((p.flags[0], p.flags[2]), (1, 1));
+        assert!(p.moon_dir[3] > 0.0 && p.moon_light[0] > 0.0);
+
+        sc.sky.show_moon = false;
+        sc.s.sky.show_moon = false;
+        let p = read(&sc);
+        assert_eq!((p.flags[0], p.flags[2]), (0, 0));
+        assert_eq!(p.moon_dir, [0.0; 4]);
+        assert_eq!(p.moon_light, [0.0; 4]);
+        assert_eq!(p.moon_view[..3], [0.0; 3]);
+        assert!(p.moon_view[3] > 0.0, "the star PSF size must survive");
     }
 
     #[test]

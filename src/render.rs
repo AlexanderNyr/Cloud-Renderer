@@ -1,5 +1,7 @@
 //! Integrator: path tracing with no time budget, converging to the exact solution.
-use crate::atmosphere::{limits, Atmosphere, RG};
+use crate::atmosphere::{Atmosphere, DirectionalLight};
+use crate::astronomy::SkyState;
+use crate::earth::EarthFrame;
 use crate::gpu::{self, Session};
 use crate::noise::{lerp, smoothstep, Field};
 use crate::phase::around;
@@ -19,6 +21,8 @@ pub(crate) const SEG: usize = TILE;
 
 pub struct Scene {
     pub s: Settings,
+    pub sky: SkyState,
+    pub earth: EarthFrame,
     pub vols: Vec<Arc<Volume>>,
     pub atm: Arc<Atmosphere>,
     /// How far the wind has carried the clouds, m.
@@ -32,8 +36,8 @@ pub struct Scene {
 /// Cache of baked layers: the camera, the sun and so on change without rebuilding voxels.
 #[derive(Default)]
 pub struct Cache {
-    layers: Vec<(CloudLayer, f32, Arc<Volume>)>,
-    air: Option<(crate::settings::Atmosphere, SunCfg, f32, Arc<Atmosphere>)>,
+    layers: Vec<(CloudLayer, f32, EarthFrame, Arc<Volume>)>,
+    air: Option<(crate::settings::Atmosphere, SunCfg, SkyCfg, f32, Arc<Atmosphere>)>,
     /// A less accurate sky, for realtime.
     pub quick: bool,
 }
@@ -143,48 +147,221 @@ pub fn lum(c: Vec3) -> f32 {
 
 impl Scene {
     pub fn build(s: &Settings, cache: &mut Cache, p: &Progress) -> Option<Scene> {
+        // Resolve automatic astronomy once, before any renderer or cache sees the scene.
+        let mut resolved = s.clone();
+        resolved.sanitize();
+        let sky = if resolved.sky.automatic {
+            crate::astronomy::resolve_render_settings(&mut resolved)
+        } else {
+            SkyState::default()
+        };
+        let s = &resolved;
         if s.quality.device != Device::Cpu {
             // The driver compiles the shader while the clouds are built.
             gpu::get(&s.quality.gpu);
         }
         p.baking.store(true, Ordering::Relaxed);
+        let earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
         let mut vols = vec![];
         let mut keep = vec![];
         for l in s.layers.iter().filter(|l| l.enabled) {
             let vs = s.quality.voxel_scale;
-            let v = match cache.layers.iter().find(|(a, b, _)| a == l && *b == vs) {
-                Some(x) => x.2.clone(),
-                None => Arc::new(Volume::bake(l, vs, &p.cancel, &p.bake)?),
+            let v = match cache.layers.iter().find(|(a, b, k, _)| a == l && *b == vs && k == &earth) {
+                Some(x) => x.3.clone(),
+                None => Arc::new(Volume::bake_with_earth(l, vs, &p.cancel, &p.bake, Some(&earth))?),
             };
-            keep.push((l.clone(), vs, v.clone()));
+            keep.push((l.clone(), vs, earth.clone(), v.clone()));
             vols.push(v);
         }
         cache.layers = keep;
         p.baking.store(false, Ordering::Relaxed);
         let mid = vols.first().map_or(1000.0, |v| v.mid_alt).max(0.0) * 1e-3;
+        let moon = (sky.enabled() && sky.show_moon && sky.moon_irradiance() > 0.0).then(|| DirectionalLight {
+            direction: sky.moon.direction,
+            irradiance: Vec3::from(s.sun.color) * s.sun.intensity * 10.0 * sky.moon_irradiance(),
+            angular_radius: sky.moon.angular_radius,
+        });
+        // The configured observer and the local curved scene share the same sky frame.
+        // Use the observer's visible solar area for scene-wide direct light;
+        // the disk itself is still occulted per pixel by `celestial`.
+        let sun_visibility = if sky.enabled() && s.sky.eclipses && s.sky.show_moon { sky.eclipse.visibility } else { 1.0 };
         let atm = match &cache.air {
-            Some((a, b, m, air)) if (a, b, *m) == (&s.atmosphere, &s.sun, mid) => air.clone(),
+            Some((a, b, k, m, air)) if a == &s.atmosphere && b == &s.sun && k == &s.sky && *m == mid => air.clone(),
             old => {
                 let old = old.as_ref().filter(|o| o.0 == s.atmosphere && o.1.angular_diameter == s.sun.angular_diameter);
                 let steps = if cache.quick { 16 } else { 64 };
-                Arc::new(Atmosphere::with_steps(&s.atmosphere, &s.sun, mid, steps, old.map(|o| &*o.3)))
+                Arc::new(Atmosphere::with_sky(
+                    &s.atmosphere,
+                    &s.sun,
+                    mid,
+                    steps,
+                    old.map(|o| &*o.4),
+                    moon,
+                    sun_visibility,
+                    &earth,
+                ))
             }
         };
-        cache.air = Some((s.atmosphere.clone(), s.sun.clone(), mid, atm.clone()));
+        cache.air = Some((s.atmosphere.clone(), s.sun.clone(), s.sky.clone(), mid, atm.clone()));
         let c = &s.camera;
         let basis = Mat3::from_rotation_y(c.yaw.to_radians())
             * Mat3::from_rotation_x(-c.pitch.to_radians())
             * Mat3::from_rotation_z(-c.roll.to_radians());
         Some(Scene {
+            sky,
+            earth: earth.clone(),
             atm,
             drift: Vec3::ZERO,
             basis,
-            pos: Vec3::new(c.x, c.alt.max(1.0), c.z),
+            pos: Vec3::new(c.x, c.alt.max(1.0) + earth.surface_y(c.x as f64, c.z as f64) as f32, c.z),
             noise: Field { dom: (4.0e6, 4.0e6), seed: 99 },
             max_dist: s.quality.max_distance_km.max(1.0) * 1000.0,
             vols,
-            s: s.clone(),
+            s: resolved.clone(),
         })
+    }
+
+    /// Moon irradiance at the top of the atmosphere, in the same units as `sun_e`.
+    pub(crate) fn moon_light(&self) -> Option<DirectionalLight> {
+        if !self.sky.enabled() || !self.sky.show_moon {
+            return None;
+        }
+        let irradiance = self.atm.sun_e * self.sky.moon_irradiance();
+        (irradiance.max_element() > 0.0).then_some(DirectionalLight {
+            direction: self.sky.moon.direction,
+            irradiance,
+            angular_radius: self.sky.moon.angular_radius,
+        })
+    }
+
+    /// Horizontal cloud drift expressed in the curved renderer frame.  A
+    /// horizontal translation also needs a vertical component when the
+    /// reference surface changes height; otherwise moving the camera and
+    /// moving the clouds would no longer be equivalent.
+    pub(crate) fn drift_vector(&self) -> Vec3 {
+        let d = self.drift;
+        if d.x == 0.0 && d.z == 0.0 && d.y == 0.0 {
+            return d;
+        }
+        let x = self.pos.x - d.x;
+        let z = self.pos.z - d.z;
+        let height = self.earth.height_m(self.pos);
+        let target_y = self.earth.surface_y(x as f64, z as f64) + height;
+        Vec3::new(d.x, d.y + self.pos.y - target_y as f32, d.z)
+    }
+
+    /// Height above the selected reference surface at a renderer point.
+    pub(crate) fn height_km(&self, p: Vec3) -> f32 {
+        self.earth.height_km(p).max(0.0) as f32
+    }
+
+    /// Express a direction in the local vertical frame at `p`.  The volume
+    /// intersection still uses the original renderer direction; this rotated
+    /// direction is for the spherically symmetric atmospheric lookup tables.
+    pub(crate) fn atmosphere_direction(&self, p: Vec3, d: Vec3) -> Vec3 {
+        self.earth.rotate_direction(Vec3::ZERO, p, d)
+    }
+
+    /// Direct solar irradiance at a point, including the local horizon.
+    pub(crate) fn sun_at(&self, p: Vec3) -> Vec3 {
+        let h = self.height_km(p);
+        let mu = self.earth.zenith_cos(p, self.atm.sun_dir);
+        self.atm.sun_e * self.atm.sun_visibility * self.atm.sun_t(h, mu)
+    }
+
+    /// Direct irradiance of the Moon or another directional source at a point.
+    pub(crate) fn light_at(&self, p: Vec3, light: &DirectionalLight) -> Vec3 {
+        let h = self.height_km(p);
+        let mu = self.earth.zenith_cos(p, light.direction);
+        light.irradiance * self.atm.light_t(h, mu, light.angular_radius)
+    }
+
+    /// Environment lookup in the local frame at the current point.
+    pub(crate) fn env_at(&self, p: Vec3, d: Vec3) -> Vec3 {
+        self.atm.env(self.atmosphere_direction(p, d))
+    }
+
+    /// Sample the finite lunar disk for a direct-lighting shadow ray.
+    pub(crate) fn sample_moon(&self, rng: &mut Rng) -> Vec3 {
+        let center = self.sky.moon.direction;
+        let radius = self.sky.moon.angular_radius;
+        if !self.sky.enabled() || !self.sky.show_moon || radius <= 0.0 {
+            return center;
+        }
+        let r = radius * rng.f().sqrt();
+        let phi = TAU * rng.f();
+        let (a, b) = center.any_orthonormal_pair();
+        (center + (a * phi.cos() + b * phi.sin()) * r).normalize()
+    }
+
+    /// Radiance of the phase-shaded lunar surface. The normalization was
+    /// calculated from the same Lambertian disk integral in `astronomy`.
+    pub(crate) fn moon_disk(&self, d: Vec3) -> Vec3 {
+        if !self.sky.show_moon || !self.sky.enabled() {
+            return Vec3::ZERO;
+        }
+        let center = self.sky.moon.direction;
+        let radius = self.sky.moon.angular_radius;
+        let delta = d - center;
+        if radius <= 0.0 || d.dot(center) <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let (a, b) = self.sky.moon_view.any_orthonormal_pair();
+        let x = delta.dot(a) / radius;
+        let y = delta.dot(b) / radius;
+        let r2 = x * x + y * y;
+        if r2 > 1.0 {
+            return Vec3::ZERO;
+        }
+        let z = (1.0 - r2).sqrt();
+        let normal = (self.sky.moon_view * z + a * x + b * y).normalize();
+        let lit = normal.dot(self.sky.moon_sun).max(0.0);
+        self.atm.sun_e * self.sky.moon_disk_gain * lit
+    }
+
+    /// A normalized Gaussian PSF for each catalog star. `Star::flux` already
+    /// contains its colour and irradiance relative to the renderer's Sun.
+    fn star_disk(&self, d: Vec3) -> Vec3 {
+        let mut out = Vec3::ZERO;
+        let sigma = self.sky.star_sigma.max(1e-5);
+        for star in self.sky.stars.iter() {
+            if d.dot(star.direction) <= 0.0 {
+                continue;
+            }
+            let angle = d.cross(star.direction).length().min(1.0).asin();
+            let q = angle / sigma;
+            if q < 8.0 {
+                out += star.flux * (-0.5 * q * q).exp() / (2.0 * PI * sigma * sigma);
+            }
+        }
+        out
+    }
+
+    /// Direct celestial radiance, including lunar occultation of the Sun.
+    /// Atmospheric and cloud transmittance are applied by the caller.
+    pub(crate) fn celestial(&self, d: Vec3) -> Vec3 {
+        let mut out = Vec3::ZERO;
+        let center = self.sky.moon.direction;
+        let angle = d.cross(center).length().min(1.0).asin();
+        // `show_moon` is a master switch for every lunar effect. A hidden Moon
+        // must not occult stars or the Sun, even when eclipses are enabled.
+        let in_moon = self.sky.enabled()
+            && self.sky.show_moon
+            && d.dot(center) > 0.0
+            && angle <= self.sky.moon.angular_radius;
+        let sun_angle = d.cross(self.atm.sun_dir).length().min(1.0).asin();
+        let sun_hit = self.s.sun.show_disk && d.dot(self.atm.sun_dir) > 0.0 && sun_angle <= self.atm.sun_r;
+        if in_moon && (!sun_hit || self.s.sky.eclipses) {
+            out += self.moon_disk(d);
+        } else if sun_hit {
+            // With solar eclipses disabled the Sun remains visible through the
+            // Moon's disk; the Moon is still opaque to stars elsewhere.
+            out += self.atm.disk(d);
+        }
+        if self.sky.show_stars && !in_moon {
+            out += self.star_disk(d);
+        }
+        out
     }
 
     pub(crate) fn camera_ray(&self, x: f32, y: f32) -> Option<Vec3> {
@@ -217,7 +394,7 @@ impl Scene {
     fn collide(&self, o: Vec3, d: Vec3, t1: f32, k: usize, rng: &mut Rng) -> Option<(f32, usize)> {
         let mut best = None;
         let mut end = t1;
-        let o = o - self.drift;
+        let o = o - self.drift_vector();
         for (i, v) in self.vols.iter().enumerate() {
             if let Some(t) = v.sample(o, d, end, v.phase[k].sigma_scale, rng) {
                 end = t;
@@ -229,7 +406,7 @@ impl Scene {
 
     fn shadow(&self, o: Vec3, d: Vec3, k: usize, rng: &mut Rng) -> f32 {
         let mut t = 1.0;
-        let o = o - self.drift;
+        let o = o - self.drift_vector();
         for v in &self.vols {
             t *= v.transmittance(o, d, self.max_dist, v.phase[k].sigma_scale, rng);
             if t <= 0.0 {
@@ -260,19 +437,31 @@ impl Scene {
 
     /// Ground lighting at a point; returns the direct contribution and the path continuation (direction, weight).
     fn shade_ground(&self, p: Vec3, d: Vec3, dist: f32, k: usize, rng: &mut Rng) -> (Vec3, Vec3, Vec3) {
+        let normal = self.earth.normal(p);
         let sun = self.atm.sample_sun(rng);
-        let e = if sun.y > 0.0 { self.atm.sun_at(0.0) } else { Vec3::ZERO };
+        let sun_cos = self.earth.zenith_cos(p, sun);
+        let e = if sun_cos > 0.0 { self.sun_at(p) } else { Vec3::ZERO };
         let lit = |rng: &mut Rng| if e.max_element() > 0.0 { self.shadow(p, sun, k, rng) } else { 0.0 };
+        let moon = self.moon_light().map(|light| {
+            let direction = self.sample_moon(rng);
+            let moon_cos = self.earth.zenith_cos(p, direction);
+            let irradiance = if moon_cos > 0.0 { self.light_at(p, &light) } else { Vec3::ZERO };
+            let visibility = if irradiance.max_element() > 0.0 { self.shadow(p, direction, k, rng) } else { 0.0 };
+            (direction, irradiance, visibility, moon_cos)
+        });
+        let moon_diffuse = moon.map_or(Vec3::ZERO, |(_, irradiance, visibility, moon_cos)| {
+            irradiance * moon_cos.max(0.0) * visibility
+        });
         let g = &self.s.ground;
-        let cosine = |rng: &mut Rng| around(Vec3::Y, rng.f().sqrt(), TAU * rng.f());
+        let cosine = |rng: &mut Rng| around(normal, rng.f().sqrt(), TAU * rng.f());
         if g.kind == GroundKind::Land {
             let a = self.ground_albedo(p, dist);
-            return (a / PI * e * sun.y.max(0.0) * lit(rng), cosine(rng), a);
+            return (a / PI * (e * sun_cos.max(0.0) * lit(rng) + moon_diffuse), cosine(rng), a);
         }
         // Water: Cox-Munk slope statistics; large waves use an explicit normal.
         let mut s2 = (0.003 + 0.00512 * g.wind) * 0.5;
         let (mut sx, mut sz) = (0.0, 0.0);
-        let foot = dist * 0.0012 / (-d.y).max(0.02);
+        let foot = dist * 0.0012 / (-d.dot(normal)).max(0.02);
         for (i, (size, share)) in [(70.0f32, 0.16f32), (24.0, 0.18), (8.0, 0.2), (2.6, 0.2), (0.9, 0.16)].iter().enumerate() {
             let vis = 1.0 - smoothstep(size * 0.15, size * 0.6, foot);
             if vis <= 0.0 {
@@ -286,7 +475,10 @@ impl Scene {
             s2 *= 1.0 - share * vis * vis * 0.8;
         }
         let s = s2.sqrt();
-        let n = Vec3::new(-(sx + s * rng.gauss()), 1.0, -(sz + s * rng.gauss())).normalize();
+        let (tx, tz) = self.earth.surface_tangents(p);
+        let wx = sx + s * rng.gauss();
+        let wz = sz + s * rng.gauss();
+        let n = (normal - tx * wx - tz * wz).normalize();
         let c = (-d.dot(n)).max(0.02);
         let fresnel = |c: f32| {
             let gg = (1.333f32 * 1.333 - 1.0 + c * c).sqrt();
@@ -297,18 +489,31 @@ impl Scene {
         let f = fresnel(c);
         let water = Vec3::from(g.water_color);
         let vis = lit(rng);
-        let mut direct = water / PI * e * sun.y.max(0.0) * vis;
+        let mut direct = water / PI * (e * sun_cos.max(0.0) * vis + moon_diffuse);
         // Sun glitter: Beckmann slope density for the half vector.
         let hv = (sun - d).normalize();
-        if hv.y > 0.05 && vis > 0.0 {
-            let (hx, hz) = (-hv.x / hv.y - sx, -hv.z / hv.y - sz);
+        if hv.dot(normal) > 0.05 && vis > 0.0 {
+            let hv_up = hv.dot(normal);
+            let (hx, hz) = (-hv.dot(tx) / hv_up - sx, -hv.dot(tz) / hv_up - sz);
             let pd = (-(hx * hx + hz * hz) / (2.0 * s2)).exp() / (TAU * s2);
-            let c4 = hv.y.powi(4);
-            direct += e * (vis * fresnel(hv.dot(sun).max(0.0)) * pd / (4.0 * c4 * (-d.y).max(0.03)));
+            let c4 = hv_up.powi(4);
+            direct += e * (vis * fresnel(hv.dot(sun).max(0.0)) * pd / (4.0 * c4 * (-d.dot(normal)).max(0.03)));
+        }
+        if let Some((moon_dir, moon_e, moon_vis, _)) = moon {
+            let hv = (moon_dir - d).normalize();
+            if hv.dot(normal) > 0.05 && moon_vis > 0.0 {
+                let hv_up = hv.dot(normal);
+                let (hx, hz) = (-hv.dot(tx) / hv_up - sx, -hv.dot(tz) / hv_up - sz);
+                let pd = (-(hx * hx + hz * hz) / (2.0 * s2)).exp() / (TAU * s2);
+                let c4 = hv_up.powi(4);
+                direct += moon_e * (moon_vis * fresnel(hv.dot(moon_dir).max(0.0)) * pd / (4.0 * c4 * (-d.dot(normal)).max(0.03)));
+            }
         }
         if rng.f() < f {
             let mut r = d - n * 2.0 * d.dot(n);
-            r.y = r.y.abs().max(1e-3);
+            if r.dot(normal) < 0.0 {
+                r -= normal * (2.0 * r.dot(normal));
+            }
             (direct, r.normalize(), Vec3::ONE)
         } else {
             (direct, cosine(rng), water)
@@ -320,8 +525,10 @@ impl Scene {
         let q = &self.s.quality;
         let Some(mut d) = self.camera_ray(x, y) else { return (Vec3::ZERO, 0.0) };
         let mut o = self.pos;
-        let alt_km = o.y * 1e-3;
-        let (g, top) = limits(alt_km as f64, d.y as f64);
+        let alt_km = self.height_km(o);
+        let g = self.earth.ground_hit(o, d).map(|t| t as f64 * 1e-3);
+        let atmosphere_d = self.atmosphere_direction(o, d);
+        let (_, top) = self.atm.ray_limits(alt_km as f64, atmosphere_d.y as f64);
         let end = g.unwrap_or(top);
         let hit = self.collide(o, d, ((end * 1000.0) as f32).min(self.max_dist), 0, rng);
 
@@ -329,38 +536,64 @@ impl Scene {
         let seg = hit.map_or(end, |h| h.0 as f64 * 1e-3);
         let god = self.s.atmosphere.god_rays && !self.vols.is_empty();
         let sun_dir = self.atm.sun_dir;
+        let atmosphere_sun = self.atmosphere_direction(o, sun_dir);
+        let moon = self.moon_light();
+        let atmosphere_moon = moon.map(|mut light| {
+            light.direction = self.atmosphere_direction(o, light.direction);
+            light
+        });
+        let moon_dir = moon.map(|light| light.direction);
         let mut sh = |t: f32, rng: &mut Rng| {
             let t = t * 1000.0;
             if t > self.max_dist { 1.0 } else { self.shadow(o + d * t, sun_dir, 0, rng) }
+        };
+        let mut msh = |t: f32, rng: &mut Rng| {
+            let t = t * 1000.0;
+            if t > self.max_dist {
+                1.0
+            } else if let Some(direction) = moon_dir {
+                self.shadow(o + d * t, direction, 0, rng)
+            } else {
+                0.0
+            }
         };
         let steps = q_steps(self.s.atmosphere.steps, seg);
         let (mut beta, mut l) = if q.transparent && hit.is_none() {
             return (Vec3::ZERO, 0.0);
         } else {
-            self.atm.segment(alt_km, d, seg, steps, rng, if god { Some(&mut sh) } else { None })
+            self.atm.segment_with_lights_dirs(
+                alt_km,
+                atmosphere_d,
+                atmosphere_sun,
+                Some((o, d)),
+                seg,
+                steps,
+                rng,
+                if god { Some(&mut sh) } else { None },
+                atmosphere_moon,
+                if god && moon.is_some() { Some(&mut msh) } else { None },
+            )
         };
 
         let mut cur = match (hit, g) {
             (Some(h), _) => Some(h),
             (None, Some(t)) => {
                 let dist = (t * 1000.0) as f32;
-                // Round Earth: in the flat scene coordinates the point lies at y=0.
+                // Put the ground point on the selected ellipsoid/geoid, not on a flat plane.
                 let mut p = o + d * dist;
-                p.y = 0.5;
+                p.y = self.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
                 let (dir, nd, w) = self.shade_ground(p, d, dist, 0, rng);
                 l += beta * dir;
                 beta *= w;
                 (o, d) = (p, nd);
                 let c = self.collide(o, d, self.max_dist, 0, rng);
                 if c.is_none() {
-                    return (l + beta * self.atm.env(d), 1.0);
+                    return (l + beta * self.env_at(o, d), 1.0);
                 }
                 c
             }
             _ => {
-                if self.s.sun.show_disk {
-                    l += beta * self.atm.disk(d);
-                }
+                l += beta * self.celestial(d);
                 return (l, 1.0);
             }
         };
@@ -379,7 +612,7 @@ impl Scene {
             let k = stage(n);
             o += d * t;
             beta *= v.albedo;
-            let e = self.atm.sun_at(o.y);
+            let e = self.sun_at(o);
             if e.max_element() > 0.0 {
                 let sd = self.atm.sample_sun(rng);
                 let ph = v.phase[k].eval(d.dot(sd));
@@ -391,6 +624,21 @@ impl Scene {
                     }
                 }
                 l += c;
+            }
+            if let Some(light) = self.moon_light() {
+                let e = self.light_at(o, &light);
+                if e.max_element() > 0.0 {
+                    let sd = self.sample_moon(rng);
+                    let ph = v.phase[k].eval(d.dot(sd));
+                    let mut c = beta * e * ph * self.shadow(o, sd, k, rng);
+                    if q.clamp > 0.0 && n > 0 {
+                        let m = c.max_element();
+                        if m > q.clamp {
+                            c *= q.clamp / m;
+                        }
+                    }
+                    l += c;
+                }
             }
             n += 1;
             if n >= q.max_bounces.max(1) {
@@ -405,24 +653,24 @@ impl Scene {
             }
             d = v.phase[k].sample(d, rng);
             let kn = stage(n);
-            let g = ground_hit(o, d);
+            let g = self.earth.ground_hit(o, d);
             cur = self.collide(o, d, g.unwrap_or(f32::MAX).min(self.max_dist), kn, rng);
             if cur.is_none() {
                 match g {
                     // Nearby ground: reflected light including cloud shadows.
                     Some(t) if t < 25000.0 => {
                         let mut p = o + d * t;
-                        p.y = 0.5;
+                        p.y = self.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
                         let (dir, nd, w) = self.shade_ground(p, d, t, 1, rng);
                         l += beta * dir;
                         beta *= w;
                         (o, d) = (p, nd);
                         cur = self.collide(o, d, self.max_dist, kn, rng);
                         if cur.is_none() {
-                            l += beta * self.atm.env(d);
+                            l += beta * self.env_at(o, d);
                         }
                     }
-                    _ => l += beta * self.atm.env(d),
+                    _ => l += beta * self.env_at(o, d),
                 }
             }
         }
@@ -434,18 +682,6 @@ fn q_steps(n: u32, km: f64) -> usize {
     // A short segment does not need the full number of steps.
     let n = n.clamp(4, 256) as f64;
     (n * (km / 40.0).sqrt().clamp(0.25, 1.0)).ceil() as usize
-}
-
-pub(crate) fn ground_hit(o: Vec3, d: Vec3) -> Option<f32> {
-    if d.y >= 0.0 {
-        return None;
-    }
-    let h = o.y.max(0.1) as f64;
-    let r = RG * 1000.0;
-    let b = (r + h) * d.y as f64;
-    let c = h * (2.0 * r + h);
-    let q = b * b - c;
-    (q >= 0.0).then(|| (c / (-b + q.sqrt())) as f32)
 }
 
 /// Samples left in the current round, in segments of `SEG` pixels: an endless list of passes over the
@@ -1095,6 +1331,109 @@ mod tests {
         assert!(Arc::ptr_eq(&a[0], &b[0]) && !Arc::ptr_eq(&a[1], &b[1]));
         s.quality.voxel_scale *= 2.0;
         assert!(!Arc::ptr_eq(&a[0], &Scene::build(&s, &mut c, &p).unwrap().vols[0]));
+    }
+
+    #[test]
+    fn hidden_moon_disables_disk_light_and_occultation() {
+        let mut s = Settings { layers: vec![], ..Default::default() };
+        s.quality.device = Device::Cpu;
+        s.sun.elevation = 90.0;
+        s.sun.azimuth = 0.0;
+        s.sun.angular_diameter = 1.0;
+        let mut cache = Cache::default();
+        cache.quick = true;
+        let mut sc = Scene::build(&s, &mut cache, &Progress::default()).unwrap();
+        sc.sky = SkyState::default();
+        sc.sky.sun = crate::astronomy::Body {
+            direction: Vec3::Y,
+            angular_radius: sc.atm.sun_r,
+            altitude: 90.0,
+            ..Default::default()
+        };
+        sc.sky.moon = crate::astronomy::Body {
+            direction: Vec3::Z,
+            angular_radius: 0.02,
+            ..Default::default()
+        };
+        sc.sky.moon_view = Vec3::Y;
+        sc.sky.moon_sun = Vec3::Y;
+        sc.sky.moon_full_irradiance = 1.0;
+        sc.sky.moon_phase_law = 1.0;
+        sc.sky.moon_lit = 1.0;
+        sc.sky.moon_disk_gain = 1.0;
+        sc.sky.show_moon = true;
+        sc.sky.show_stars = true;
+        sc.sky.stars = Arc::from(vec![crate::astronomy::Star { direction: Vec3::Z, flux: Vec3::ONE }]);
+        sc.sky.jd_utc = crate::astronomy::J2000;
+        sc.sky.jd_tt = crate::astronomy::J2000;
+        sc.s.sky.automatic = true;
+        sc.s.sky.show_moon = true;
+        sc.s.sky.show_stars = true;
+        sc.s.sky.eclipses = true;
+
+        assert!(sc.moon_light().is_some());
+        assert_eq!(sc.celestial(Vec3::Z), sc.moon_disk(Vec3::Z));
+
+        // Hiding the Moon removes its light and its occultation, but not stars
+        // or the ordinary solar disk.
+        sc.sky.show_moon = false;
+        sc.s.sky.show_moon = false;
+        assert!(sc.moon_light().is_none());
+        assert_eq!(sc.celestial(Vec3::Z), sc.star_disk(Vec3::Z));
+
+        // With eclipses off the Sun remains visible through the lunar disk;
+        // with them on the opaque lunar disk wins at the overlap.
+        sc.sky.show_moon = true;
+        sc.s.sky.show_moon = true;
+        sc.sky.moon.direction = Vec3::Y;
+        sc.s.sky.eclipses = false;
+        assert_eq!(sc.celestial(Vec3::Y), sc.atm.disk(Vec3::Y));
+        sc.s.sky.eclipses = true;
+        assert_eq!(sc.celestial(Vec3::Y), sc.moon_disk(Vec3::Y));
+
+        sc.sky.show_moon = false;
+        sc.s.sky.show_moon = false;
+        assert_eq!(sc.celestial(Vec3::Y), sc.atm.disk(Vec3::Y));
+    }
+
+    #[test]
+    fn automatic_astronomy_reaches_the_scene() {
+        let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+        (s.quality.width, s.quality.height) = (16, 16);
+        s.sky = SkyCfg {
+            automatic: true,
+            year: 2024,
+            month: 4,
+            day: 8,
+            hour: 18.288417,
+            utc_offset: 0.0,
+            latitude: 25.287,
+            longitude: -104.138,
+            ..Default::default()
+        };
+        let p = Progress::default();
+        let mut cache = Cache::default();
+        cache.quick = true;
+        let sc = Scene::build(&s, &mut cache, &p).unwrap();
+        assert!(sc.sky.enabled());
+        assert!(!sc.atm.moon_ms.is_empty());
+        assert!((sc.s.sun.elevation - sc.sky.sun.altitude).abs() < 1e-5);
+        assert_eq!(sc.atm.sun_visibility, 0.0);
+        assert_eq!(sc.atm.sun_at(0.0), Vec3::ZERO);
+        assert!(sc.atm.disk(sc.sky.sun.direction).max_element() > 0.0);
+        let film = Film::new(16, 16);
+        render(&sc, &film, &p, 2);
+        assert!(film.snapshot().rgb.iter().all(|c| c.is_finite() && c.min_element() >= 0.0));
+
+        let mut hidden = s.clone();
+        hidden.sky.show_moon = false;
+        let mut hidden_cache = Cache::default();
+        hidden_cache.quick = true;
+        let hidden = Scene::build(&hidden, &mut hidden_cache, &p).unwrap();
+        assert_eq!(hidden.sky.eclipse.kind, crate::astronomy::EclipseKind::None);
+        assert_eq!(hidden.atm.sun_visibility, 1.0);
+        assert!(hidden.moon_light().is_none());
+        assert!(hidden.atm.moon_ms.is_empty());
     }
 
     /// A card that does not exist is not an error: the CPU renders the whole frame and says why.

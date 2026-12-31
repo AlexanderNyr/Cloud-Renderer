@@ -236,5 +236,22 @@
   "Building clouds {}%": "Construyendo nubes {}%",
   "{} / {} samples": "{} / {} muestras",
   "Realtime: {}×{}, {} frames per second, {} passes": "Tiempo real: {}×{}, {} fotogramas por segundo, {} pasadas",
-  "Stopped. To continue, create the video again with the same settings and file name.": "Detenido. Para continuar, cree el vídeo de nuevo con los mismos ajustes y nombre de archivo."
+  "Stopped. To continue, create the video again with the same settings and file name.": "Detenido. Para continuar, cree el vídeo de nuevo con los mismos ajustes y nombre de archivo.",
+  "Astronomy": "Astronomía",
+  "Calculate from date, time and place": "Calcular por fecha, hora y lugar",
+  "Year": "Año",
+  "Month": "Mes",
+  "Day": "Día",
+  "Local hour": "Hora local",
+  "UTC offset (hours)": "Desfase UTC (horas)",
+  "Latitude (°)": "Latitud (°)",
+  "Longitude (°)": "Longitud (°)",
+  "Observer altitude (m)": "Altitud del observador (m)",
+  "Show the Moon": "Mostrar la Luna",
+  "Show stars": "Mostrar estrellas",
+  "Solar eclipses": "Eclipses solares",
+  "Time-lapse over video (hours)": "Aceleración temporal en el video (horas)",
+  "Earth model": "Modelo de la Tierra",
+  "WGS-84 ellipsoid": "Elipsoide WGS-84",
+  "EGM2008 geoid": "Geoide EGM2008"
 }

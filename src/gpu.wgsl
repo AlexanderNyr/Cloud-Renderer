@@ -6,7 +6,6 @@
 const PI = 3.14159265358979;
 const TAU = 6.28318530717959;
 const FAR = 1e30;
-const RG = 6360.0;
 const TOP = 100.0;
 const TW = 256u; const TH = 64u; const MS = 32u; const EW = 512u; const EH = 256u;
 const B = 8.0;
@@ -28,14 +27,15 @@ struct Params {
     pos: vec3<f32>, clamp_at: f32,
     ray: vec3<f32>, mie_s: f32,
     ozone: vec3<f32>, mie_e: f32,
-    sun_dir: vec3<f32>, sun_cos: f32,
+    sun_dir: vec3<f32>, sun_visibility: f32,
     sun_e: vec3<f32>, sun_r: f32,
     ground: vec3<f32>, ms_gain: f32,
     water: vec3<f32>, wind: f32,
     mie_h: f32, mie_g: f32, variation: f32, waves: f32,
     exact_orders: u32, diffuse_order: u32, max_bounces: u32, steps: u32,
     god_rays: u32, transparent_bg: u32, show_disk: u32, ocean: u32,
-    trans_at: u32, ms_at: u32, env_at: u32, nvol: u32,
+    trans_at: u32, ms_at: u32, moon_ms_at: u32, env_at: u32, nvol: u32,
+    earth_a: vec4<f32>, earth_b: vec4<f32>, earth_c: vec4<f32>, earth_d: vec4<f32>,
     vols: array<Vol>,
 }
 struct Job {
@@ -52,6 +52,15 @@ struct Slot {
     rng: vec2<u32>, pad: vec2<u32>,
 }
 struct Ctl { taken: atomic<u32>, alive: atomic<u32> }
+struct Sky {
+    moon_dir: vec4<f32>,
+    moon_light: vec4<f32>,
+    moon_view: vec4<f32>,
+    moon_sun: vec4<f32>,
+    flags: vec4<u32>,
+    star_dir: array<vec4<f32>, 20>,
+    star_color: array<vec4<f32>, 20>,
+}
 
 @group(0) @binding(0) var<storage, read> P: Params;
 @group(0) @binding(1) var<storage, read> heap: array<u32>;
@@ -61,6 +70,7 @@ struct Ctl { taken: atomic<u32>, alive: atomic<u32> }
 @group(0) @binding(5) var<storage, read_write> slots: array<Slot>;
 @group(0) @binding(6) var<storage, read_write> film: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> ctl: Ctl;
+@group(0) @binding(11) var<storage, read> K: Sky;
 
 var<private> rs: vec2<u32>;
 var<private> s: Slot;
@@ -282,21 +292,15 @@ fn bilinear(at: u32, w: u32, h: u32, px: f32, py: f32) -> vec3<f32> {
     let fx = x - f32(xi);
     return mix(mix(lut(i), lut(i + 3u), fx), mix(lut(i + r), lut(i + r + 3u), fx), y - f32(yi));
 }
-// f32 is enough here: the altitude change is computed on its own, without subtracting radii.
-fn advance(h0: f32, mu: f32, t: f32) -> f32 {
-    let r0 = RG + h0;
-    let q = t * (t + 2.0 * r0 * mu);
-    return h0 + q / (sqrt(max(r0 * r0 + q, 0.0)) + r0);
-}
 // Distance to the ground (negative if missed) and to the top of the atmosphere.
 fn limits(h: f32, mu: f32) -> vec2<f32> {
-    let r = RG + h;
+    let r = P.earth_d.z + h;
     let b = r * mu;
-    let cg = h * (RG + r);
+    let cg = h * (P.earth_d.z + r);
     let dg = b * b - cg;
     var g = -1.0;
     if mu < 0.0 && dg >= 0.0 { g = cg / (-b + sqrt(dg)); }
-    let ct = (TOP - h) * (r + RG + TOP);
+    let ct = (TOP - h) * (r + P.earth_d.z + TOP);
     let q = sqrt(max(b * b + ct, 0.0));
     return vec2(g, select(q - b, ct / (q + b), b > 0.0));
 }
@@ -311,33 +315,57 @@ fn smooth01(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / (b - a), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
-fn sun_t(h0: f32, mu: f32) -> vec3<f32> {
+fn light_t(h0: f32, mu: f32, radius: f32) -> vec3<f32> {
     let h = clamp(h0, 0.0, TOP);
-    let mh = -sqrt(h * (2.0 * RG + h)) / (RG + h);
-    let vis = smooth01(-1.0, 1.0, (mu - mh) / P.sun_r);
+    let mh = -sqrt(h * (2.0 * P.earth_d.z + h)) / (P.earth_d.z + h);
+    let vis = smooth01(-1.0, 1.0, (mu - mh) / max(radius, 0.0001));
     if vis <= 0.0 { return vec3(0.0); }
     let v = sqrt(clamp((mu - mh) / (1.0 - mh), 0.0, 1.0));
     return bilinear(P.trans_at, TW, TH, v * f32(TW - 1u), sqrt(h / TOP) * f32(TH - 1u)) * vis;
 }
-fn sun_at(alt: f32) -> vec3<f32> { return P.sun_e * sun_t(alt * 1e-3, P.sun_dir.y); }
+fn sun_t(h0: f32, mu: f32) -> vec3<f32> { return light_t(h0, mu, P.sun_r); }
+fn sun_at(alt: f32) -> vec3<f32> { return P.sun_e * P.sun_visibility * sun_t(alt * 1e-3, P.sun_dir.y); }
+fn moon_at(alt: f32) -> vec3<f32> {
+    return K.moon_light.xyz * light_t(alt * 1e-3, K.moon_dir.y, K.moon_dir.w);
+}
+fn sun_at_point(p: vec3<f32>) -> vec3<f32> {
+    let h = earth_height(p) * 1e-3;
+    let mu = dot(P.sun_dir, earth_normal(p));
+    return P.sun_e * P.sun_visibility * sun_t(h, mu);
+}
+fn moon_at_point(p: vec3<f32>) -> vec3<f32> {
+    let h = earth_height(p) * 1e-3;
+    let mu = dot(K.moon_dir.xyz, earth_normal(p));
+    return K.moon_light.xyz * light_t(h, mu, K.moon_dir.w);
+}
 fn ms_at(h: f32, mu: f32) -> vec3<f32> {
     return bilinear(P.ms_at, MS, MS, (mu * 0.5 + 0.5) * f32(MS - 1u), h / TOP * f32(MS) - 0.5) * P.ms_gain;
 }
+fn moon_ms_at(h: f32, mu: f32) -> vec3<f32> {
+    return bilinear(P.moon_ms_at, MS, MS, (mu * 0.5 + 0.5) * f32(MS - 1u), h / TOP * f32(MS) - 0.5) * P.ms_gain;
+}
 struct Seg { t: vec3<f32>, l: vec3<f32> }
 fn segment(o: vec3<f32>, d: vec3<f32>, dist: f32, steps: u32) -> Seg {
-    let h0 = o.y * 1e-3;
-    let r0 = RG + h0;
-    let c = dot(d, P.sun_dir);
+    let h0 = earth_height(o) * 1e-3;
+    let r0 = P.earth_d.z + h0;
+    let ad = earth_rotate_direction(vec3(0.0), o, d);
+    let sun_d = earth_rotate_direction(vec3(0.0), o, P.sun_dir);
+    let moon_d = earth_rotate_direction(vec3(0.0), o, K.moon_dir.xyz);
+    let c = dot(ad, sun_d);
     let pr = 3.0 / (16.0 * PI) * (1.0 + c * c);
     let g = P.mie_g;
     let k = 1.0 + g * g - 2.0 * g * c;
     let pm = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * k * sqrt(k));
     let god = P.god_rays != 0u && P.nvol > 0u;
-    var t = vec3(1.0);
-    var single = vec3(0.0);
-    var multi = vec3(0.0);
-    var cum = 0.0;
-    var pick = -1.0;
+    let moon_on = max(K.moon_light.x, max(K.moon_light.y, K.moon_light.z)) > 0.0;
+    var t = vec3<f32>(1.0);
+    var sun_single = vec3<f32>(0.0);
+    var moon_single = vec3<f32>(0.0);
+    var multi = vec3<f32>(0.0);
+    var sun_cum = 0.0;
+    var moon_cum = 0.0;
+    var sun_pick = -1.0;
+    var moon_pick = -1.0;
     let jit = rnd();
     for (var i = 0u; i < steps; i++) {
         let x0 = f32(i) / f32(steps);
@@ -345,28 +373,52 @@ fn segment(o: vec3<f32>, d: vec3<f32>, dist: f32, steps: u32) -> Seg {
         let t0 = dist * x0 * x0;
         let t1 = dist * x1 * x1;
         let tm = mix(t0, t1, 0.25 + 0.5 * jit);
-        let h = clamp(advance(h0, d.y, tm), 0.0, TOP);
+        // Use the actual curved/geoid ray, not a spherical altitude
+        // approximation, for direct atmospheric integration.
+        let h = clamp(earth_height(o + d * (tm * 1000.0)) * 1e-3, 0.0, TOP);
         let l = local(h);
         let st = exp(-l.ext * (t1 - t0));
-        let int = (1.0 - st) / max(l.ext, vec3(1e-9)) * t;
-        let ms = (r0 * P.sun_dir.y + tm * c) / (RG + h);
-        let v = int * (l.ray * pr + l.mie * pm) * sun_t(h, ms) * P.sun_e;
-        multi += int * (l.ray + l.mie) * ms_at(h, ms) * P.sun_e;
-        single += v;
-        let w = v.x + v.y + v.z;
-        cum += w;
-        if god && w > 0.0 && rnd() * cum < w { pick = mix(t0, t1, rnd()); }
+        let int = (1.0 - st) / max(l.ext, vec3<f32>(1e-9)) * t;
+        let ms = (r0 * sun_d.y + tm * c) / (P.earth_d.z + h);
+        let s = int * (l.ray * pr + l.mie * pm) * sun_t(h, ms) * P.sun_e * P.sun_visibility;
+        multi += int * (l.ray + l.mie) * ms_at(h, ms) * P.sun_e * P.sun_visibility;
+        sun_single += s;
+        var sm = vec3<f32>(0.0);
+        if moon_on {
+            let cm = dot(ad, moon_d);
+            let prm = 3.0 / (16.0 * PI) * (1.0 + cm * cm);
+            let km = 1.0 + g * g - 2.0 * g * cm;
+            let pmm = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + cm * cm) / ((2.0 + g * g) * km * sqrt(km));
+            let mm = (r0 * moon_d.y + tm * cm) / (P.earth_d.z + h);
+            sm = int * (l.ray * prm + l.mie * pmm) * light_t(h, mm, K.moon_dir.w) * K.moon_light.xyz;
+            moon_single += sm;
+            multi += int * (l.ray + l.mie) * moon_ms_at(h, mm) * K.moon_light.xyz;
+        }
+        if god {
+            let w = s.x + s.y + s.z;
+            sun_cum += w;
+            if w > 0.0 && rnd() * sun_cum < w { sun_pick = mix(t0, t1, rnd()); }
+            if moon_on {
+                let wm = sm.x + sm.y + sm.z;
+                moon_cum += wm;
+                if wm > 0.0 && rnd() * moon_cum < wm { moon_pick = mix(t0, t1, rnd()); }
+            }
+        }
         t *= st;
     }
-    if pick >= 0.0 && pick * 1000.0 <= P.max_dist {
-        single *= shadow(o + d * (pick * 1000.0), P.sun_dir, 0u);
+    if sun_pick >= 0.0 && sun_pick * 1000.0 <= P.max_dist {
+        sun_single *= shadow(o + d * (sun_pick * 1000.0), P.sun_dir, 0u);
     }
-    return Seg(t, single + multi);
+    if moon_pick >= 0.0 && moon_pick * 1000.0 <= P.max_dist {
+        moon_single *= shadow(o + d * (moon_pick * 1000.0), K.moon_dir.xyz, 0u);
+    }
+    return Seg(t, sun_single + moon_single + multi);
 }
-fn env(d: vec3<f32>) -> vec3<f32> {
-    let v = asin(clamp(d.y, -1.0, 1.0)) / (PI * 0.5);
+fn env_at(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let ad = earth_rotate_direction(vec3(0.0), p, d);
+    let v = asin(clamp(ad.y, -1.0, 1.0)) / (PI * 0.5);
     let y = (sign(v) * sqrt(abs(v)) * 0.5 + 0.5) * f32(EH - 1u);
-    var x = atan2(d.x, d.z) / TAU * f32(EW) - 0.5;
+    var x = atan2(ad.x, ad.z) / TAU * f32(EW) - 0.5;
     if x < 0.0 { x += f32(EW); }
     let xi = u32(x) % EW;
     let xn = (xi + 1u) % EW;
@@ -400,6 +452,74 @@ fn around_offset(d: vec3<f32>, r: f32, phi: f32) -> vec3<f32> {
     let t = vec3(1.0 + sg * d.x * d.x * a, sg * b, -sg * d.x);
     let v = vec3(b, sg + d.y * d.y * a, -d.y);
     return normalize(d + (t * cos(phi) + v * sin(phi)) * r);
+}
+
+// Orthonormal basis around a unit vector, shared by the lunar surface and sampling.
+fn sky_a(d: vec3<f32>) -> vec3<f32> {
+    let sg = select(-1.0, 1.0, d.z >= 0.0);
+    let a = -1.0 / (sg + d.z);
+    return vec3(1.0 + sg * d.x * d.x * a, sg * d.x * d.y * a, -sg * d.x);
+}
+fn sky_b(d: vec3<f32>) -> vec3<f32> {
+    let sg = select(-1.0, 1.0, d.z >= 0.0);
+    let a = -1.0 / (sg + d.z);
+    let b = d.x * d.y * a;
+    return vec3(b, sg + d.y * d.y * a, -d.y);
+}
+fn in_moon(d: vec3<f32>) -> bool {
+    let r = K.moon_dir.w;
+    // A hidden Moon has no lunar effect, including occultation.
+    if r <= 0.0 || K.flags.x == 0u || dot(d, K.moon_dir.xyz) <= 0.0 { return false; }
+    let q = length(cross(d, K.moon_dir.xyz));
+    let angle = q + q * q * q / 6.0;
+    return angle <= r;
+}
+fn moon_disk(d: vec3<f32>) -> vec3<f32> {
+    if K.flags.x == 0u || !in_moon(d) { return vec3(0.0); }
+    let r = K.moon_dir.w;
+    let delta = d - K.moon_dir.xyz;
+    let a = sky_a(K.moon_view.xyz);
+    let b = sky_b(K.moon_view.xyz);
+    let x = dot(delta, a) / r;
+    let y = dot(delta, b) / r;
+    let z = sqrt(max(1.0 - x * x - y * y, 0.0));
+    let normal = normalize(K.moon_view.xyz * z + a * x + b * y);
+    let lit = max(dot(normal, K.moon_sun.xyz), 0.0);
+    return P.sun_e * K.moon_light.w * lit;
+}
+fn celestial(d: vec3<f32>) -> vec3<f32> {
+    var out = vec3(0.0);
+    let hit = in_moon(d);
+    let q = length(cross(d, P.sun_dir));
+    let sun_angle = q + q * q * q / 6.0;
+    let sun_hit = P.show_disk != 0u && dot(d, P.sun_dir) > 0.0 && sun_angle <= P.sun_r;
+    if hit && (!sun_hit || K.flags.z != 0u) {
+        out += moon_disk(d);
+    } else if sun_hit {
+        // With solar eclipses disabled the Sun remains visible through the
+        // Moon's disk; the Moon is still opaque to stars elsewhere.
+        out += disk(d);
+    }
+    if K.flags.y != 0u && !hit {
+        let sigma = max(K.moon_view.w, 0.00001);
+        for (var i = 0u; i < 20u; i++) {
+            if i >= K.flags.w { break; }
+            let sd = K.star_dir[i].xyz;
+            if dot(d, sd) <= 0.0 { continue; }
+            let q = length(cross(d, sd));
+            let angle = q + q * q * q / 6.0;
+            let z = angle / sigma;
+            if z < 8.0 {
+                out += K.star_color[i].xyz * exp(-0.5 * z * z) / (2.0 * PI * sigma * sigma);
+            }
+        }
+    }
+    return out;
+}
+fn sample_moon() -> vec3<f32> {
+    let center = K.moon_dir.xyz;
+    let r = K.moon_dir.w * sqrt(rnd());
+    return around_offset(center, r, TAU * rnd());
 }
 
 // ---------------------------------------------------------------- ground noise
@@ -473,24 +593,39 @@ fn fresnel(c: f32) -> f32 {
     let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
     return 0.5 * a * a * (1.0 + b * b);
 }
-fn cosine_up() -> vec3<f32> {
+fn cosine_up(normal: vec3<f32>) -> vec3<f32> {
     let u = sqrt(rnd());
-    return around(vec3(0.0, 1.0, 0.0), u, TAU * rnd());
+    return around(normal, u, TAU * rnd());
 }
 struct Bounce { direct: vec3<f32>, dir: vec3<f32>, w: vec3<f32> }
 fn shade_ground(p: vec3<f32>, d: vec3<f32>, dist: f32, k: u32) -> Bounce {
+    let normal = earth_normal(p);
     let sun = sample_sun();
+    let sun_cos = dot(sun, normal);
     var e = vec3(0.0);
-    if sun.y > 0.0 { e = sun_at(0.0); }
+    if sun_cos > 0.0 { e = sun_at_point(p); }
     var vis = 0.0;
     if max(e.x, max(e.y, e.z)) > 0.0 { vis = shadow(p, sun, k); }
+    var moon_dir = vec3(0.0);
+    var moon_e = vec3(0.0);
+    var moon_vis = 0.0;
+    var moon_cos = 0.0;
+    if max(K.moon_light.x, max(K.moon_light.y, K.moon_light.z)) > 0.0 {
+        moon_dir = sample_moon();
+        moon_cos = dot(moon_dir, normal);
+        if moon_cos > 0.0 { moon_e = moon_at_point(p); }
+        if max(moon_e.x, max(moon_e.y, moon_e.z)) > 0.0 { moon_vis = shadow(p, moon_dir, k); }
+    }
+    let moon_diffuse = moon_e * max(moon_cos, 0.0) * moon_vis;
     if P.ocean == 0u {
         let a = ground_albedo(p, dist);
-        return Bounce(a / PI * e * max(sun.y, 0.0) * vis, cosine_up(), a);
+        return Bounce(a / PI * (e * max(sun_cos, 0.0) * vis + moon_diffuse), cosine_up(normal), a);
     }
+    let tx = earth_tangent_x(p);
+    let tz = earth_tangent_z(p);
     var s2 = (0.003 + 0.00512 * P.wind) * 0.5;
     var sl = vec2(0.0);
-    let foot = dist * 0.0012 / max(-d.y, 0.02);
+    let foot = dist * 0.0012 / max(-dot(d, normal), 0.02);
     var sizes = array<vec2<f32>, 5>(vec2(70.0, 0.16), vec2(24.0, 0.18), vec2(8.0, 0.2), vec2(2.6, 0.2), vec2(0.9, 0.16));
     for (var i = 0u; i < 5u; i++) {
         let size = sizes[i].x;
@@ -502,32 +637,179 @@ fn shade_ground(p: vec3<f32>, d: vec3<f32>, dist: f32, k: u32) -> Bounce {
         s2 *= 1.0 - share * seen * seen * 0.8;
     }
     let sd = sqrt(s2);
-    let n = normalize(vec3(-(sl.x + sd * rnd_gauss()), 1.0, -(sl.y + sd * rnd_gauss())));
+    let wx = sl.x + sd * rnd_gauss();
+    let wz = sl.y + sd * rnd_gauss();
+    let n = normalize(normal - tx * wx - tz * wz);
     let f = fresnel(max(-dot(d, n), 0.02));
-    var direct = P.water / PI * e * max(sun.y, 0.0) * vis;
+    var direct = P.water / PI * (e * max(sun_cos, 0.0) * vis + moon_diffuse);
     let hv = normalize(sun - d);
-    if hv.y > 0.05 && vis > 0.0 {
-        let q = -hv.xz / hv.y - sl;
+    if dot(hv, normal) > 0.05 && vis > 0.0 {
+        let hv_up = dot(hv, normal);
+        let q = vec2(-dot(hv, tx) / hv_up - sl.x, -dot(hv, tz) / hv_up - sl.y);
         let pd = exp(-dot(q, q) / (2.0 * s2)) / (TAU * s2);
-        let c4 = hv.y * hv.y * hv.y * hv.y;
-        direct += e * (vis * fresnel(max(dot(hv, sun), 0.0)) * pd / (4.0 * c4 * max(-d.y, 0.03)));
+        let c4 = hv_up * hv_up * hv_up * hv_up;
+        direct += e * (vis * fresnel(max(dot(hv, sun), 0.0)) * pd / (4.0 * c4 * max(-dot(d, normal), 0.03)));
+    }
+    if max(moon_e.x, max(moon_e.y, moon_e.z)) > 0.0 && moon_vis > 0.0 {
+        let mh = normalize(moon_dir - d);
+        if dot(mh, normal) > 0.05 {
+            let mh_up = dot(mh, normal);
+            let q = vec2(-dot(mh, tx) / mh_up - sl.x, -dot(mh, tz) / mh_up - sl.y);
+            let pd = exp(-dot(q, q) / (2.0 * s2)) / (TAU * s2);
+            let c4 = mh_up * mh_up * mh_up * mh_up;
+            direct += moon_e * (moon_vis * fresnel(max(dot(mh, moon_dir), 0.0)) * pd / (4.0 * c4 * max(-dot(d, normal), 0.03)));
+        }
     }
     if rnd() < f {
         var r = d - n * 2.0 * dot(d, n);
-        r.y = max(abs(r.y), 1e-3);
+        if dot(r, normal) < 0.0 { r -= normal * (2.0 * dot(r, normal)); }
         return Bounce(direct, normalize(r), vec3(1.0));
     }
-    return Bounce(direct, cosine_up(), P.water);
+    return Bounce(direct, cosine_up(normal), P.water);
+}
+// Local WGS-84/geoid surface, in the same east/up/north frame as the CPU.
+// All ellipsoid coefficients use meters.  earth_d retains the mixed
+// horizontal/vertical terms of the full ECEF ellipsoid quadratic.
+// earth_a = (qa, qb, qxx, qxz), earth_b = (qzz, N0, gx, gz),
+// earth_c = (geoid qxx, qxz, qzz, model), earth_d = (qxy, qzy, atmosphere radius, 0).
+fn earth_ellipsoid_y(x: f32, z: f32) -> f32 {
+    let qa = P.earth_a.x;
+    let qb = P.earth_a.y + P.earth_d.x * x + P.earth_d.y * z;
+    let c = P.earth_a.z * x * x + P.earth_a.w * x * z + P.earth_b.x * z * z;
+    let disc = sqrt(max(qb * qb - 4.0 * qa * c, 0.0));
+    if abs(c) > 1e-30 { return 2.0 * c / (-qb - disc); }
+    return 0.0;
+}
+fn earth_surface_y(p: vec3<f32>) -> f32 {
+    var h = earth_ellipsoid_y(p.x, p.z);
+    if P.earth_c.w > 0.5 {
+        h += P.earth_b.y + P.earth_b.z * p.x + P.earth_b.w * p.z
+            + 0.5 * P.earth_c.x * p.x * p.x + P.earth_c.y * p.x * p.z
+            + 0.5 * P.earth_c.z * p.z * p.z;
+    }
+    return h;
+}
+fn earth_surface_gradient(p: vec3<f32>) -> vec2<f32> {
+    let x = p.x;
+    let z = p.z;
+    let y = earth_ellipsoid_y(x, z);
+    let fy = 2.0 * P.earth_a.x * y + P.earth_a.y + P.earth_d.x * x + P.earth_d.y * z;
+    let fx = 2.0 * P.earth_a.z * x + P.earth_a.w * z + P.earth_d.x * y;
+    let fz = 2.0 * P.earth_b.x * z + P.earth_a.w * x + P.earth_d.y * y;
+    var g = vec2(0.0);
+    if abs(fy) > 1e-20 { g = vec2(-fx / fy, -fz / fy); }
+    if P.earth_c.w > 0.5 {
+        g += vec2(P.earth_b.z + P.earth_c.x * x + P.earth_c.y * z,
+                  P.earth_b.w + P.earth_c.y * x + P.earth_c.z * z);
+    }
+    return g;
+}
+fn earth_height(p: vec3<f32>) -> f32 { return p.y - earth_surface_y(p); }
+fn earth_normal(p: vec3<f32>) -> vec3<f32> {
+    let g = earth_surface_gradient(p);
+    return normalize(vec3(-g.x, 1.0, -g.y));
+}
+fn earth_tangent_x(p: vec3<f32>) -> vec3<f32> {
+    let g = earth_surface_gradient(p);
+    return normalize(vec3(1.0, g.x, 0.0));
+}
+fn earth_tangent_z(p: vec3<f32>) -> vec3<f32> {
+    let g = earth_surface_gradient(p);
+    return normalize(vec3(0.0, g.y, 1.0));
+}
+fn earth_rotate_direction(from_p: vec3<f32>, to_p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let n0 = earth_normal(from_p);
+    let n1 = earth_normal(to_p);
+    let axis = cross(n0, n1);
+    let sine = length(axis);
+    if sine < 1e-7 { return d; }
+    let a = axis / sine;
+    let angle = atan2(sine, clamp(dot(n0, n1), -1.0, 1.0));
+    let c = cos(angle);
+    // Component conversion is the inverse of the basis rotation.
+    let s = -sin(angle);
+    return d * c + cross(a, d) * s + a * dot(a, d) * (1.0 - c);
+}
+fn earth_root_valid(t: f32) -> bool {
+    return t > 0.0001 && t <= 2000000.0;
+}
+fn earth_refine_geoid(o: vec3<f32>, d: vec3<f32>, t0: f32) -> f32 {
+    var t = t0;
+    for (var i = 0; i < 40; i++) {
+        let p = o + d * t;
+        let h = earth_height(p);
+        if abs(h) < 0.05 { return select(-1.0, t, t > 0.0); }
+        let g = earth_surface_gradient(p);
+        let dh = d.y - g.x * d.x - g.y * d.z;
+        if abs(dh) < 1e-12 { break; }
+        let next = clamp(t - h / dh, 0.0, 2000000.0);
+        if abs(next - t) < 0.005 { t = next; break; }
+        t = next;
+    }
+    let h = earth_height(o + d * t);
+    return select(-1.0, t, abs(h) < 2.0 && t > 0.0);
 }
 fn ground_hit(o: vec3<f32>, d: vec3<f32>) -> f32 {
-    if d.y >= 0.0 { return -1.0; }
-    let h = max(o.y, 0.1);
-    let r = RG * 1000.0;
-    let b = (r + h) * d.y;
-    let c = h * (2.0 * r + h);
-    let q = b * b - c;
-    if q < 0.0 { return -1.0; }
-    return c / (-b + sqrt(q));
+    let h0 = earth_height(o);
+    if h0 <= 0.0 { return 0.0; }
+    if dot(d, d) < 1e-20 { return -1.0; }
+    let dn = normalize(d);
+    let ox = o.x; let oy = o.y; let oz = o.z;
+    let dx = dn.x; let dy = dn.y; let dz = dn.z;
+    let qa = P.earth_a.x;
+    let qb = P.earth_a.y;
+    let qxx = P.earth_a.z;
+    let qxz = P.earth_a.w;
+    let qzz = P.earth_b.x;
+    let qxy = P.earth_d.x;
+    let qzy = P.earth_d.y;
+    let a = qa * dy * dy + qxx * dx * dx + qzz * dz * dz
+        + qxz * dx * dz + qxy * dx * dy + qzy * dz * dy;
+    let b = qb * dy + 2.0 * qa * oy * dy + 2.0 * qxx * ox * dx
+        + 2.0 * qzz * oz * dz + qxz * (ox * dz + oz * dx)
+        + qxy * (ox * dy + oy * dx) + qzy * (oz * dy + oy * dz);
+    let c = qb * oy + qa * oy * oy + qxx * ox * ox + qzz * oz * oz
+        + qxz * ox * oz + qxy * ox * oy + qzy * oz * oy;
+    var t0 = -1.0;
+    var t1 = -1.0;
+    if abs(a) > 1e-30 {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let root = sqrt(disc);
+            let q = -0.5 * (b + select(root, -root, b < 0.0));
+            if abs(q) > 1e-30 {
+                t0 = q / a;
+                t1 = c / q;
+            } else {
+                t0 = (-b - root) / (2.0 * a);
+                t1 = (-b + root) / (2.0 * a);
+            }
+        }
+    } else if abs(b) > 1e-30 {
+        t0 = -c / b;
+    }
+    var best = -1.0;
+    if P.earth_c.w < 0.5 {
+        if earth_root_valid(t0) { best = t0; }
+        if earth_root_valid(t1) && (best < 0.0 || t1 < best) { best = t1; }
+        return best;
+    }
+    if earth_root_valid(t0) {
+        let r = earth_refine_geoid(o, dn, t0);
+        if r >= 0.0 { best = r; }
+    }
+    if earth_root_valid(t1) {
+        let r = earth_refine_geoid(o, dn, t1);
+        if r >= 0.0 && (best < 0.0 || r < best) { best = r; }
+    }
+    if dy < 0.0 {
+        let tg = h0 / (-dy);
+        if earth_root_valid(tg) {
+            let r = earth_refine_geoid(o, dn, tg);
+            if r >= 0.0 && (best < 0.0 || r < best) { best = r; }
+        }
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------- film
@@ -569,7 +851,7 @@ fn stage(n: u32) -> u32 {
 }
 fn continue_with(h: Hit) {
     if h.t < 0.0 {
-        s.l += s.beta * env(s.d);
+        s.l += s.beta * env_at(s.o, s.d);
         finish(1.0);
         return;
     }
@@ -627,9 +909,11 @@ fn start() -> bool {
     if cr.w == 0.0 { finish(0.0); return true; }
     let d = cr.xyz;
     let o = P.pos;
-    let lim = limits(o.y * 1e-3, d.y);
-    let land = lim.x >= 0.0;
-    let end = select(lim.y, lim.x, land);
+    let ad = earth_rotate_direction(vec3(0.0), o, d);
+    let lim = limits(earth_height(o) * 1e-3, ad.y);
+    let land_dist = ground_hit(o, d);
+    let land = land_dist >= 0.0;
+    let end = select(lim.y, land_dist * 1e-3, land);
     let hit = collide(o, d, min(end * 1000.0, P.max_dist), 0u);
     let missed = hit.t < 0.0;
     if P.transparent_bg != 0u && missed { finish(0.0); return true; }
@@ -648,7 +932,7 @@ fn start() -> bool {
     if land {
         let dist = end * 1000.0;
         var p = o + d * dist;
-        p.y = 0.5;
+        p.y = earth_surface_y(p) + 0.5;
         let b = shade_ground(p, d, dist, 0u);
         s.l += s.beta * b.direct;
         s.beta *= b.w;
@@ -657,7 +941,7 @@ fn start() -> bool {
         continue_with(collide(p, b.dir, P.max_dist, 0u));
         return true;
     }
-    if P.show_disk != 0u { s.l += s.beta * disk(d); }
+    s.l += s.beta * celestial(d);
     finish(1.0);
     return true;
 }
@@ -668,7 +952,7 @@ fn scatter() {
     let k = stage(s.n);
     s.o += s.d * s.t;
     s.beta *= P.vols[vi].albedo;
-    let e = sun_at(s.o.y);
+    let e = sun_at_point(s.o);
     if max(e.x, max(e.y, e.z)) > 0.0 {
         let sd = sample_sun();
         var c = s.beta * e * phase_eval(P.vols[vi].phase[k], dot(s.d, sd)) * shadow(s.o, sd, k);
@@ -677,6 +961,18 @@ fn scatter() {
             if m > P.clamp_at { c *= P.clamp_at / m; }
         }
         s.l += c;
+    }
+    if max(K.moon_light.x, max(K.moon_light.y, K.moon_light.z)) > 0.0 {
+        let e = moon_at_point(s.o);
+        if max(e.x, max(e.y, e.z)) > 0.0 {
+            let sd = sample_moon();
+            var c = s.beta * e * phase_eval(P.vols[vi].phase[k], dot(s.d, sd)) * shadow(s.o, sd, k);
+            if P.clamp_at > 0.0 && s.n > 0u {
+                let m = max(c.x, max(c.y, c.z));
+                if m > P.clamp_at { c *= P.clamp_at / m; }
+            }
+            s.l += c;
+        }
     }
     s.n++;
     if s.n >= P.max_bounces { finish(1.0); return; }
@@ -693,7 +989,7 @@ fn scatter() {
     var h = collide(s.o, s.d, end, kn);
     if h.t < 0.0 && g >= 0.0 && g < 25000.0 {
         var p = s.o + s.d * g;
-        p.y = 0.5;
+        p.y = earth_surface_y(p) + 0.5;
         let b = shade_ground(p, s.d, g, 1u);
         s.l += s.beta * b.direct;
         s.beta *= b.w;

@@ -118,6 +118,7 @@ mod tests {
         names.extend(Device::ALL.iter().map(|x| x.label()));
         names.extend(Projection::ALL.iter().map(|x| x.label()));
         names.extend(ToneMap::ALL.iter().map(|x| x.label()));
+        names.extend(crate::earth::EarthModel::ALL.iter().map(|x| x.label()));
         for n in names {
             assert!(SAME.contains(&n) || TABLES[1].contains_key(n), "{n}");
         }
@@ -126,7 +127,7 @@ mod tests {
     /// Every key must still be used by the window or by the settings.
     #[test]
     fn no_stale_keys() {
-        let src = [include_str!("bin/gui.rs"), include_str!("settings.rs"), include_str!("post.rs")].concat();
+        let src = [include_str!("bin/gui.rs"), include_str!("settings.rs"), include_str!("post.rs"), include_str!("earth.rs")].concat();
         for k in TABLES[1].keys() {
             assert!(src.contains(&format!("\"{k}\"")), "unused key: {k}");
         }

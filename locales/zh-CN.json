@@ -236,5 +236,22 @@
   "Building clouds {}%": "正在生成云 {}%",
   "{} / {} samples": "{} / {} 采样",
   "Realtime: {}×{}, {} frames per second, {} passes": "实时：{}×{}，每秒 {} 帧，{} 遍",
-  "Stopped. To continue, create the video again with the same settings and file name.": "已停止。要继续，请使用相同的设置和文件名再次创建视频。"
+  "Stopped. To continue, create the video again with the same settings and file name.": "已停止。要继续，请使用相同的设置和文件名再次创建视频。",
+  "Astronomy": "天文",
+  "Calculate from date, time and place": "根据日期、时间和地点计算",
+  "Year": "年",
+  "Month": "月",
+  "Day": "日",
+  "Local hour": "本地时间（小时）",
+  "UTC offset (hours)": "UTC 偏移（小时）",
+  "Latitude (°)": "纬度 (°)",
+  "Longitude (°)": "经度 (°)",
+  "Observer altitude (m)": "观测者海拔（米）",
+  "Show the Moon": "显示月亮",
+  "Show stars": "显示恒星",
+  "Solar eclipses": "日食",
+  "Time-lapse over video (hours)": "视频时间加速（小时）",
+  "Earth model": "地球模型",
+  "WGS-84 ellipsoid": "WGS-84 椭球体",
+  "EGM2008 geoid": "EGM2008 大地水准面"
 }

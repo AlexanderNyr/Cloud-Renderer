@@ -1,4 +1,5 @@
 //! Sparse voxel grid: bricks of 8³ cells (9³ nodes), each with its own majorant.
+use crate::earth::EarthFrame;
 use crate::noise::Field;
 use crate::phase::Phase;
 use crate::rng::Rng;
@@ -51,7 +52,21 @@ fn grid(size: Vec3, longest: f32, mut bricks: usize) -> (f32, IVec3) {
 impl Volume {
     /// `None` if the render was cancelled.
     pub fn bake(l: &CloudLayer, voxel_scale: f32, cancel: &AtomicBool, progress: &AtomicUsize) -> Option<Volume> {
-        let shape = Shape::new(l);
+        Self::bake_with_earth(l, voxel_scale, cancel, progress, None)
+    }
+
+    /// Bake a non-repeating layer on the selected curved reference surface.
+    /// Periodic layers retain their original tangent frame; see
+    /// `Shape::with_earth`.  `None` keeps the original local/flat-grid behavior
+    /// for low-level tests.
+    pub fn bake_with_earth(
+        l: &CloudLayer,
+        voxel_scale: f32,
+        cancel: &AtomicBool,
+        progress: &AtomicUsize,
+        earth: Option<&EarthFrame>,
+    ) -> Option<Volume> {
+        let shape = earth.map_or_else(|| Shape::new(l), |e| Shape::with_earth(l, e));
         let vox = ((l.voxels as f32 * voxel_scale) as usize).clamp(32, 8192);
         let longest = if shape.repeat { shape.size.x } else { shape.size.max_element() };
         let (brick, dims) = grid(shape.size, longest, vox.div_ceil(B));
@@ -62,9 +77,15 @@ impl Volume {
         if shape.uses_prims() {
             bins = vec![vec![]; total];
             for (i, p) in shape.prims.iter().enumerate() {
+                let (center, radius) = shape.bin_prim(*p);
+                // Binning uses the warped primitive, while the candidate list
+                // remains in shape coordinates for density evaluation.
+                let mut world_p = *p;
+                world_p.c = center;
+                world_p.r = if shape.earth.is_some() { Vec3::splat(radius.max_element()) } else { radius };
                 let m = Vec3::splat(shape.margin + voxel);
-                let lo = ((p.c - p.r - m - shape.origin) / brick).floor().as_ivec3();
-                let hi = ((p.c + p.r + m - shape.origin) / brick).floor().as_ivec3();
+                let lo = ((center - radius - m - shape.origin) / brick).floor().as_ivec3();
+                let hi = ((center + radius + m - shape.origin) / brick).floor().as_ivec3();
                 for y in lo.y.max(0)..=hi.y.min(dims.y - 1) {
                     for z in lo.z..=hi.z {
                         for x in lo.x..=hi.x {
@@ -76,8 +97,8 @@ impl Volume {
                                 continue;
                             }
                             let a = shape.origin + IVec3::new(x, y, z).as_vec3() * brick;
-                            let near = p.c.clamp(a, a + brick);
-                            let v = ((near - p.c).abs() - m).max(Vec3::ZERO) / p.r;
+                            let near = world_p.c.clamp(a, a + brick);
+                            let v = ((near - world_p.c).abs() - m).max(Vec3::ZERO) / world_p.r;
                             if v.length_squared() <= 1.0 {
                                 bins[((c.y * dims.z + c.z) * dims.x + c.x) as usize].push(i as u32);
                             }
@@ -110,12 +131,13 @@ impl Volume {
                             return None;
                         }
                         let mid = base + brick * 0.5;
+                        let shape_mid = shape.to_shape(mid);
                         for &b in &bins[i] {
                             let mut p = shape.prims[b as usize];
                             if shape.repeat {
-                                // Nearest periodic copy.
-                                p.c.x -= ((p.c.x - mid.x) / shape.size.x).round() * shape.size.x;
-                                p.c.z -= ((p.c.z - mid.z) / shape.size.z).round() * shape.size.z;
+                                // Nearest periodic copy in the original shape frame.
+                                p.c.x -= ((p.c.x - shape_mid.x) / shape.size.x).round() * shape.size.x;
+                                p.c.z -= ((p.c.z - shape_mid.z) / shape.size.z).round() * shape.size.z;
                             }
                             cand.push(p);
                         }
@@ -194,7 +216,7 @@ impl Volume {
             sigma,
             albedo: 1.0 - l.absorption.clamp(0.0, 1.0),
             phase: [ph, ph.reduced(), ph.diffuse()],
-            mid_alt: shape.origin.y + shape.size.y * 0.5,
+            mid_alt: shape.mid_alt,
         })
     }
 

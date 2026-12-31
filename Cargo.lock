@@ -136,6 +136,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "astro-rust"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c619da9afe91d02e1ccb4c511806c0383c8c3ae311fed965f4ca671c870e0dee"
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -504,6 +510,7 @@ dependencies = [
 name = "cloud_render"
 version = "1.4.0"
 dependencies = [
+ "astro-rust",
  "bytemuck",
  "eframe",
  "glam",

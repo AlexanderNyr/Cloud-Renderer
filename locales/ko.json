@@ -236,5 +236,22 @@
   "Building clouds {}%": "구름 생성 중 {}%",
   "{} / {} samples": "{} / {} 샘플",
   "Realtime: {}×{}, {} frames per second, {} passes": "실시간: {}×{}, 초당 {}프레임, {}패스",
-  "Stopped. To continue, create the video again with the same settings and file name.": "중지되었습니다. 계속하려면 같은 설정과 파일 이름으로 비디오를 다시 만드세요."
+  "Stopped. To continue, create the video again with the same settings and file name.": "중지되었습니다. 계속하려면 같은 설정과 파일 이름으로 비디오를 다시 만드세요.",
+  "Astronomy": "천문학",
+  "Calculate from date, time and place": "날짜, 시간 및 위치로 계산",
+  "Year": "연",
+  "Month": "월",
+  "Day": "일",
+  "Local hour": "현지 시간 (시간)",
+  "UTC offset (hours)": "UTC 오프셋 (시간)",
+  "Latitude (°)": "위도 (°)",
+  "Longitude (°)": "경도 (°)",
+  "Observer altitude (m)": "관측자 고도 (m)",
+  "Show the Moon": "달 표시",
+  "Show stars": "별 표시",
+  "Solar eclipses": "일식",
+  "Time-lapse over video (hours)": "동영상 시간 경과 (시간)",
+  "Earth model": "지구 모델",
+  "WGS-84 ellipsoid": "WGS-84 타원체",
+  "EGM2008 geoid": "EGM2008 지오이드"
 }
