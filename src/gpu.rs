@@ -261,8 +261,14 @@ struct Params {
     moon_ms_at: u32,
     env_at: u32,
     nvol: u32,
-    /// WGSL aligns the following Earth vectors and `array<Vol>` to 16 bytes.
+    /// WGSL inserts twelve bytes here to align the following vec4 values.
     pad: [u32; 3],
+    /// x: aperture, y: focus distance (m), z: bokeh blades, w: DOF enabled.
+    lens: [f32; 4],
+    /// x: heap offset, y/z: image size, w: lighting/background flags.
+    hdri_size: [u32; 4],
+    /// x: rotation (radians), y: linear strength.
+    hdri_xform: [f32; 4],
     earth_a: [f32; 4],
     earth_b: [f32; 4],
     earth_c: [f32; 4],
@@ -510,6 +516,13 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         at
     };
     let (trans_at, ms_at, moon_ms_at, env_at) = (lut(&a.trans), lut(&a.ms), lut(&a.moon_ms), lut(&a.env));
+    let (hdri_at, hdri_w, hdri_h, hdri_flags) = if let Some(map) = &sc.environment {
+        let at = lut(map.pixels());
+        let flags = (sc.hdri_lighting() as u32) | ((sc.hdri_background() as u32) << 1);
+        (at, map.width, map.height, flags)
+    } else {
+        (0, 0, 0, 0)
+    };
     let g = &sc.s.ground;
     let mut earth = sc.earth.shader_coefficients();
     // earth_d.z is shared with the atmospheric LUTs; the other two lanes
@@ -558,6 +571,14 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         env_at,
         nvol: vols.len() as u32,
         pad: [0; 3],
+        lens: [
+            sc.s.camera.aperture,
+            sc.s.camera.focus_distance,
+            sc.s.camera.bokeh_blades as f32,
+            (sc.s.camera.dof && sc.s.camera.projection == Projection::Perspective) as u32 as f32,
+        ],
+        hdri_size: [hdri_at, hdri_w, hdri_h, hdri_flags],
+        hdri_xform: [sc.s.environment.rotation.to_radians(), sc.s.environment.strength, 0.0, 0.0],
         earth_a: earth[0],
         earth_b: earth[1],
         earth_c: earth[2],
@@ -927,7 +948,7 @@ mod tests {
         same!(Params: cam_x, fov_k, cam_y, max_dist, cam_z, projection, pos, clamp_at, ray, mie_s, ozone, mie_e, sun_dir,
             sun_visibility, sun_e, sun_r, ground, ms_gain, water, wind, mie_h, mie_g, variation, waves, exact_orders,
             diffuse_order, max_bounces, steps, god_rays, transparent, show_disk, ocean, trans_at, ms_at, moon_ms_at, env_at, nvol,
-            earth_a, earth_b, earth_c, earth_d);
+            lens, hdri_size, hdri_xform, earth_a, earth_b, earth_c, earth_d);
         let sky = get("Sky");
         assert_eq!(sky.1, size_of::<SkyParams>());
         for (name, expected) in [
@@ -944,6 +965,19 @@ mod tests {
         // The volumes follow the parameters directly.
         assert_eq!(get("Params").0.last().unwrap(), &("vols".to_string(), size_of::<Params>()));
         assert_eq!(get("Slot").1 as u64, SLOT);
+    }
+
+    #[test]
+    fn hdri_parameters_and_pixels_are_uploaded() {
+        let mut sc = scene();
+        sc.s.environment.enabled = true;
+        sc.s.environment.strength = 3.0;
+        sc.environment = Some(std::sync::Arc::new(crate::environment::EnvironmentMap::synthetic()));
+        let (bytes, heap) = scene_data(&sc);
+        let p: Params = bytemuck::pod_read_unaligned(&bytes[..std::mem::size_of::<Params>()]);
+        assert_eq!(p.hdri_size[1..], [2, 1, 3]);
+        assert!((p.hdri_xform[1] - 3.0).abs() < 1e-6);
+        assert!(heap.len() > 512 * 256 * 3);
     }
 
     #[test]

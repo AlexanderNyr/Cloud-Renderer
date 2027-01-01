@@ -145,6 +145,16 @@ impl Shape {
             }
             _ => margin = 0.0,
         }
+        // A small, smooth breathing/morphing of the primitive envelopes makes
+        // convective clouds evolve as well as the procedural edge texture.
+        // The envelope is exactly unchanged at phase zero.
+        if l.evolution_phase != 0.0 {
+            for (i, p) in prims.iter_mut().enumerate() {
+                let envelope = l.evolution_phase.clamp(-1.0, 1.0);
+                let k = 1.0 + 0.05 * envelope * (l.evolution_phase + i as f32 * 0.37).sin();
+                p.r *= k.clamp(0.85, 1.15);
+            }
+        }
         let (origin, size) = if hero {
             repeat = false;
             let (mut lo, mut hi) = (Vec3::splat(1e9), Vec3::splat(-1e9));
@@ -263,6 +273,13 @@ impl Shape {
         !self.prims.is_empty()
     }
 
+    /// A continuous coordinate drift for the procedural texture. It is zero
+    /// for an ordinary still scene and advances with `evolution_phase`.
+    fn evolution_offset(&self, scale: f32) -> Vec3 {
+        let t = self.l.evolution_phase;
+        Vec3::new(t * scale * 0.37, t * scale * 0.19, -t * scale * 0.29)
+    }
+
     /// Coordinate warping breaks up the regularity of the spheres.
     fn warp(&self, p: Vec3) -> Vec3 {
         let b = self.l.billow_size;
@@ -270,6 +287,7 @@ impl Shape {
         if wa <= 0.0 {
             return Vec3::ZERO;
         }
+        let p = p + self.evolution_offset(b * 1.7);
         Vec3::new(
             self.f.fbm(p, b * 1.7, 2, 40),
             self.f.fbm(p, b * 1.7, 2, 50) * 0.7,
@@ -320,7 +338,8 @@ impl Shape {
         let l = &self.l;
         let y = p.y - l.base_alt;
         let cov = l.coverage.clamp(0.0, 1.0);
-        let q = Vec3::new(p.x, 0.0, p.z) - self.wind * (y / l.height * l.shear);
+        let q = Vec3::new(p.x, 0.0, p.z) - self.wind * (y / l.height * l.shear)
+            + self.evolution_offset(l.width * 4.5);
         let big = self.f.fbm(q, l.width * 4.5, 3, 3);
         let h = match l.kind {
             CloudKind::Stratus => {
@@ -355,7 +374,7 @@ impl Shape {
         }
         // Fall streaks: ice crystals lag behind the cloud head and form hooks.
         let trail = -self.wind * l.shear * (1.0 - t).powi(2);
-        let q = p + trail;
+        let q = p + trail + self.evolution_offset(l.width * 1.6);
         let big = self.f.fbm(q, l.width * 1.6, 3, 1);
         let mask = smoothstep(0.62 - l.coverage, 1.15 - l.coverage, big * 0.8 + 0.5);
         if mask <= 0.0 {
@@ -399,7 +418,7 @@ impl Shape {
             return lwc;
         }
         // Some edges are crisp (growing towers), others are evaporating.
-        let soft = smoothstep(-0.25, 0.55, self.f.fbm(p, b * 2.6, 2, 70));
+        let soft = smoothstep(-0.25, 0.55, self.f.fbm(p + self.evolution_offset(b * 2.6), b * 2.6, 2, 70));
         let edge = l.edge.max(0.5) * lerp(1.0, 4.0, soft * l.wisp);
         // The anvil is ice: smooth and blurred, without cauliflower detail.
         let ice = if l.kind == CloudKind::Cumulonimbus { smoothstep(0.72, 0.9, y / l.height) } else { 0.0 };
@@ -430,7 +449,7 @@ impl Shape {
         }
         // Flat base.
         let br = l.base_rough;
-        let floor = -y + br * self.f.fbm(p, b * 1.8, 3, 90);
+        let floor = -y + br * self.f.fbm(p + self.evolution_offset(b * 1.8), b * 1.8, 3, 90);
         let base = floor / lerp(1.0, 2.5, l.wisp);
         let d = d.max(base);
         let x = (-d / edge).clamp(0.0, 1.0);
@@ -492,6 +511,16 @@ mod tests {
         assert!(curved.earth.is_none());
         assert_eq!(curved.origin, flat.origin);
         assert_eq!(curved.size, flat.size);
+    }
+
+    #[test]
+    fn evolution_phase_changes_the_shape() {
+        for &kind in CloudKind::ALL {
+            let still = Shape::new(&CloudLayer::of(kind));
+            let evolved = Shape::new(&CloudLayer { evolution_phase: 1.3, ..CloudLayer::of(kind) });
+            assert_ne!(probe(&still, 500), probe(&evolved, 500), "{kind:?}");
+            assert_eq!(probe(&still, 100), probe(&Shape::new(&CloudLayer::of(kind)), 100));
+        }
     }
 
     #[test]

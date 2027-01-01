@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Program window: settings on the left, frame on the right. Rendering runs in a separate thread.
-use cloud_render::{flight::*, gpu, post, render::*, settings::*, video};
+use cloud_render::{flight::*, gpu, post, project, render::*, settings::*, video};
 use cloud_render::i18n::{self, tr, trf};
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,24 @@ struct Developed {
     took: Duration,
 }
 
+enum DevelopMessage {
+    Ready(Developed),
+    Failed { job: u64, error: String },
+}
+
+#[derive(Clone)]
+struct BatchItem {
+    settings: Settings,
+    output: PathBuf,
+}
+
+#[derive(Clone)]
+struct ActiveBatch {
+    index: usize,
+    job: u64,
+    output: PathBuf,
+}
+
 /// A video being made.
 struct Movie {
     state: Arc<video::State>,
@@ -54,13 +72,21 @@ struct App {
     play: Option<Instant>,
     film: Option<Movie>,
     s: Settings,
+    /// Explicit project file and undo/redo state.
+    project_path: Option<PathBuf>,
+    history: project::EditHistory<Settings>,
+    last_edit: Option<Instant>,
+    /// Projects waiting for their turn in the batch queue.
+    batch: Vec<BatchItem>,
+    batch_index: usize,
+    batch_active: Option<ActiveBatch>,
     job: Option<Job>,
     next_id: u64,
     cache: Arc<Mutex<Cache>>,
     tex: Option<egui::TextureHandle>,
     shown: Option<Developed>,
-    rx: mpsc::Receiver<Developed>,
-    tx: mpsc::Sender<Developed>,
+    rx: mpsc::Receiver<DevelopMessage>,
+    tx: mpsc::Sender<DevelopMessage>,
     busy: bool,
     dirty: bool,
     last_dev: Instant,
@@ -88,9 +114,33 @@ fn threads(n: u32) -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1)
 }
 
+/// Scale a preview without forcing both dimensions to at least 16 pixels.
+/// The old independent clamp turned a 32768×1 frame into a square preview.
+fn preview_dimensions(w: u32, h: u32) -> (u32, u32) {
+    let k = (480.0 / w.max(h) as f32).min(1.0);
+    let scale = |v: u32| ((v as f32 * k).round() as u32).max(1);
+    (scale(w), scale(h))
+}
+
+fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>().cloned().or(p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or(tr("render failure").into())
+}
+
+fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(panic_message)
+}
+
+fn has_render_samples(p: &Progress) -> bool {
+    p.pass.load(Relaxed) > 0
+        || p.rows.load(Relaxed) > 0
+        || p.cpu_samples.load(Relaxed) > 0
+        || p.gpu_samples.load(Relaxed) > 0
+}
+
 impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let initial = Settings::default();
         App {
             flight: None,
             place: [960, 540],
@@ -99,7 +149,13 @@ impl App {
             moved: Instant::now(),
             play: None,
             film: None,
-            s: Settings::default(),
+            s: initial.clone(),
+            project_path: None,
+            history: project::EditHistory::new(initial),
+            last_edit: None,
+            batch: vec![],
+            batch_index: 0,
+            batch_active: None,
             job: None,
             next_id: 1,
             cache: Default::default(),
@@ -138,6 +194,85 @@ impl App {
         }
     }
 
+    /// Replace the editable project without leaving a render with different settings running.
+    fn replace_settings(&mut self, s: Settings) {
+        // Loading another project or using history also cancels an active queue.
+        self.batch_active = None;
+        self.leave_realtime();
+        if let Some(j) = &self.job {
+            j.prog.discard.store(true, Relaxed);
+        }
+        self.stop();
+        self.job = None;
+        self.s = s;
+        self.play = None;
+        self.previewed = None;
+        self.changed_at = Instant::now();
+        self.dirty = true;
+        self.preset = "Custom";
+    }
+
+    fn record_settings(&mut self) {
+        let coalesce = self.last_edit.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+        if self.history.record_coalesced(self.s.clone(), coalesce) {
+            self.last_edit = Some(Instant::now());
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(s) = self.history.undo() {
+            self.last_edit = None;
+            self.replace_settings(s);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(s) = self.history.redo() {
+            self.last_edit = None;
+            self.replace_settings(s);
+        }
+    }
+
+    fn load_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).pick_file() else { return };
+        match project::load(&path) {
+            Ok(s) => {
+                self.replace_settings(s);
+                self.project_path = Some(path.clone());
+                self.msg = (trf("Opened: {}", &[&path.display()]), false);
+            }
+            Err(e) => self.msg = (trf("Could not open the file: {}", &[&e]), true),
+        }
+    }
+
+    fn write_project(&mut self, path: &Path) {
+        self.msg = match project::save(path, &self.s) {
+            Ok(()) => {
+                self.project_path = Some(path.to_path_buf());
+                (trf("Saved: {}", &[&path.display()]), false)
+            }
+            Err(e) => (trf("Could not save {}: {}", &[&path.display(), &e]), true),
+        };
+    }
+
+    fn save_project(&mut self) {
+        if let Some(path) = self.project_path.clone() {
+            self.write_project(&path);
+        } else {
+            self.save_project_as();
+        }
+    }
+
+    fn save_project_as(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("JSON settings"), &["json"])
+            .set_file_name("cloud.json")
+            .save_file()
+        {
+            self.write_project(&path);
+        }
+    }
+
     fn start(&mut self, preview: bool, ctx: &egui::Context) {
         self.leave_realtime();
         if let Some(j) = &self.job {
@@ -147,9 +282,7 @@ impl App {
         self.stop();
         let mut s = self.s.clone();
         if preview {
-            let k = (480.0 / s.quality.width.max(s.quality.height) as f32).min(1.0);
-            s.quality.width = ((s.quality.width as f32 * k) as u32).max(16);
-            s.quality.height = ((s.quality.height as f32 * k) as u32).max(16);
+            (s.quality.width, s.quality.height) = preview_dimensions(s.quality.width, s.quality.height);
             s.quality.spp = 48;
             s.quality.voxel_scale = 0.35;
             s.quality.noise_threshold = 0.0;
@@ -327,6 +460,7 @@ impl App {
             num(ui, &mut a.sun_move, -90.0..=90.0, "Sun rises (+) or sets (−) by, °", "");
             num(ui, &mut a.drift, 0.0..=500.0, "Speed of the clouds, m/s", "Real clouds move at 5–30 m/s; faster is a time-lapse.");
             num(ui, &mut a.drift_dir, 0.0..=360.0, "They move towards, °", "");
+            num(ui, &mut a.evolution, 0.0..=10.0, "Shape evolution / s", "Advances cloud shape and texture during video and realtime playback. Zero keeps them fixed.");
             ui.label(RichText::new(tr("Quality")).strong());
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut a.fast, true, tr("Fast")).on_hover_text(tr("Ray marching as in realtime: seconds per frame, slightly different light."));
@@ -365,6 +499,107 @@ impl App {
             }
             self.make_video(p, &ctx);
         }
+    }
+
+    fn start_batch(&mut self, ctx: &egui::Context) {
+        if self.batch_active.is_some() || self.batch.is_empty() || self.running() {
+            return;
+        }
+        self.batch_index = 0;
+        self.start_batch_item(ctx);
+    }
+
+    fn start_batch_item(&mut self, ctx: &egui::Context) {
+        let Some(item) = self.batch.get(self.batch_index).cloned() else {
+            self.msg = (tr("Batch complete").into(), false);
+            return;
+        };
+        self.replace_settings(item.settings);
+        self.start(false, ctx);
+        let Some(job) = self.job.as_ref().map(|j| j.id) else { return };
+        self.batch_active = Some(ActiveBatch { index: self.batch_index, job, output: item.output });
+    }
+
+    /// The normal render job saves its frame; only then the next queued project starts.
+    fn watch_batch(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.batch_active.clone() else { return };
+        let Some(job) = self.job.as_ref() else {
+            self.batch_active = None;
+            return;
+        };
+        if job.id != active.job || !job.done.load(Relaxed) || job.took.is_none() {
+            return;
+        }
+        if let Some(error) = job.failed.lock().unwrap().clone() {
+            self.batch_active = None;
+            self.msg = (trf("Render error: {}", &[&error]), true);
+            return;
+        }
+        // Keep the active marker until save_to has cloned this item's post settings.
+        self.save_to(vec![active.output], ctx);
+        self.batch_active = None;
+        self.batch_index = active.index + 1;
+        if self.batch_index < self.batch.len() {
+            self.start_batch_item(ctx);
+        } else {
+            self.msg = (tr("Batch complete").into(), false);
+        }
+    }
+
+    fn stop_batch(&mut self) {
+        self.batch_active = None;
+        self.stop();
+        self.msg = (tr("Batch stopped").into(), false);
+    }
+
+    fn batch_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        section(ui, "Batch render queue", false, |ui| {
+            if self.batch_active.is_some() {
+                ui.label(tr("Batch queue is running"));
+                if ui.button(tr("Stop queue")).clicked() {
+                    self.stop_batch();
+                }
+                return;
+            }
+            if ui.button(tr("Add current project…")).clicked() {
+                let mut dialog = rfd::FileDialog::new().set_file_name("cloud.png");
+                for (extension, name) in post::FORMATS {
+                    dialog = dialog.add_filter(tr(name), &[*extension]);
+                }
+                if let Some(mut path) = dialog.save_file() {
+                    if path.extension().is_none() {
+                        path.set_extension("png");
+                    }
+                    match post::check_path(&path) {
+                        Ok(()) => self.batch.push(BatchItem { settings: self.s.clone(), output: path }),
+                        Err(e) => self.msg = (trf("Could not save {}: {}", &[&path.display(), &e]), true),
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.batch.is_empty() && !self.running(), egui::Button::new(tr("Start queue"))).clicked() {
+                    self.start_batch(&ctx);
+                }
+                if ui.add_enabled(!self.batch.is_empty(), egui::Button::new(tr("Clear queue"))).clicked() {
+                    self.batch.clear();
+                    self.batch_index = 0;
+                }
+            });
+            let mut remove = None;
+            for (i, item) in self.batch.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(trf("{} — {}", &[&(i + 1), &item.output.display()]));
+                    if ui.button(tr("Delete")).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.batch.remove(i);
+                self.batch_index = 0;
+            }
+        });
     }
 
     /// Continue a finished or stopped frame for another `n` samples.
@@ -418,9 +653,7 @@ impl App {
             let e = match r {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(e),
-                Err(p) => Some(
-                    p.downcast_ref::<String>().cloned().or(p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or(tr("render failure").into()),
-                ),
+                Err(p) => Some(panic_message(p)),
             };
             *failed.lock().unwrap() = e;
             done.store(true, Relaxed);
@@ -456,27 +689,35 @@ impl App {
         let side = ctx.input(|i| i.max_texture_side);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let t = Instant::now();
-            let hdr = cached.unwrap_or_else(|| Arc::new(post::denoise(&film.snapshot(), strength)));
-            // The same picture as in the saved file.
-            let c = if alpha { post::develop(&post::straight(&hdr), &p) } else { post::develop(&hdr, &p) };
-            let px = c
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let v = *c * 255.0 + 0.5;
-                    let a = hdr.alpha[i];
-                    if !alpha || a >= 0.999 {
-                        return Color32::from_rgb(v.x as u8, v.y as u8, v.z as u8);
-                    }
-                    // Transparency is shown over a checkerboard.
-                    let b = if (i % hdr.w / 12 + i / hdr.w / 12) % 2 == 0 { 70.0 } else { 95.0 };
-                    let m = v * a + b * (1.0 - a);
-                    Color32::from_rgb(m.x as u8, m.y as u8, m.z as u8)
-                })
-                .collect();
-            let img = fit_texture(egui::ColorImage { size: [hdr.w, hdr.h], pixels: px }, side);
-            let _ = tx.send(Developed { job: id, preview, img, hdr, key, took: t.elapsed() });
+            let result = catch_panic(|| {
+                let t = Instant::now();
+                let hdr = cached.unwrap_or_else(|| Arc::new(post::denoise(&film.snapshot(), strength)));
+                // The same picture as in the saved file.
+                let c = if alpha { post::develop(&post::straight(&hdr), &p) } else { post::develop(&hdr, &p) };
+                let px = c
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let v = *c * 255.0 + 0.5;
+                        let a = hdr.alpha[i];
+                        if !alpha || a >= 0.999 {
+                            return Color32::from_rgb(v.x as u8, v.y as u8, v.z as u8);
+                        }
+                        // Transparency is shown over a checkerboard.
+                        let b = if (i % hdr.w / 12 + i / hdr.w / 12) % 2 == 0 { 70.0 } else { 95.0 };
+                        let m = v * a + b * (1.0 - a);
+                        Color32::from_rgb(m.x as u8, m.y as u8, m.z as u8)
+                    })
+                    .collect();
+                let img = fit_texture(egui::ColorImage { size: [hdr.w, hdr.h], pixels: px }, side);
+                Developed { job: id, preview, img, hdr, key, took: t.elapsed() }
+            });
+            // Always send a completion message: a panic must not leave `busy` set forever.
+            let message = match result {
+                Ok(d) => DevelopMessage::Ready(d),
+                Err(error) => DevelopMessage::Failed { job: id, error },
+            };
+            let _ = tx.send(message);
             ctx.request_repaint();
         });
     }
@@ -486,7 +727,8 @@ impl App {
         let Some(j) = &self.job else { return };
         self.saving.fetch_add(1, Relaxed);
         let saving = self.saving.clone();
-        let (film, p, alpha) = (j.film.clone(), self.s.post.clone(), j.settings.quality.transparent);
+        let p = if self.batch_active.is_some() { j.settings.post.clone() } else { self.s.post.clone() };
+        let (film, alpha) = (j.film.clone(), j.settings.quality.transparent);
         let (slot, ctx) = (self.saved.clone(), ctx.clone());
         self.msg = (tr("Saving…").into(), false);
         std::thread::spawn(move || {
@@ -507,14 +749,14 @@ impl App {
         });
     }
 
-    /// Writes a finished or stopped frame once.
+    /// Writes a finished frame, or a stopped partial frame, once.
     fn autosave_frame(&mut self, ctx: &egui::Context) {
         let fin = self.job.as_ref().filter(|j| {
-            !j.preview && j.done.load(Relaxed) && j.prog.pass.load(Relaxed) > 0 && j.id != self.saved_job
+            !j.preview && j.done.load(Relaxed) && has_render_samples(&j.prog) && j.id != self.saved_job
         });
         if let Some(id) = fin.map(|j| j.id) {
-            self.saved_job = id;
             if self.autosave {
+                self.saved_job = id;
                 let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
                 let _ = std::fs::create_dir_all(&dir);
                 let settings = self.job.as_ref().map(|j| Settings { post: self.s.post.clone(), ..j.settings.clone() });
@@ -561,32 +803,19 @@ impl App {
                 }
             });
         });
-        ui.horizontal(|ui| {
-            if ui.button(tr("Open settings…")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).pick_file() {
-                    let r = std::fs::read_to_string(&p)
-                        .map_err(|e| e.to_string())
-                        .and_then(|t| Settings::parse(&t));
-                    match r {
-                        Ok(s) => {
-                            self.s = s;
-                            self.layer = 0;
-                            self.preset = "Custom";
-                        }
-                        Err(e) => self.msg = (trf("Could not open the file: {}", &[&e]), true),
-                    }
-                }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Load project…")).clicked() {
+                self.load_project();
+                self.layer = 0;
             }
-            if ui.button(tr("Save settings…")).clicked() {
-                if let Some(p) =
-                    rfd::FileDialog::new().add_filter(tr("JSON settings"), &["json"]).set_file_name("cloud.json").save_file()
-                {
-                    let r = std::fs::write(&p, serde_json::to_string_pretty(&self.s).unwrap());
-                    self.msg = match r {
-                        Ok(()) => (trf("Saved: {}", &[&p.display()]), false),
-                        Err(e) => (trf("Could not save {}: {}", &[&p.display(), &e]), true),
-                    };
-                }
+            if ui.button(tr("Save project")).clicked() {
+                self.save_project();
+            }
+            if ui.button(tr("Save project as…")).clicked() {
+                self.save_project_as();
+            }
+            if let Some(path) = &self.project_path {
+                ui.label(trf("Project: {}", &[&path.display()]));
             }
         });
         ui.separator();
@@ -683,6 +912,28 @@ impl App {
             }
         });
 
+        section(ui, "HDRI environment", false, |ui| {
+            let e = &mut s.environment;
+            ui.checkbox(&mut e.enabled, tr("Use HDRI"));
+            ui.horizontal(|ui| {
+                ui.label(tr("HDRI file"));
+                if ui.button(tr("Choose file…")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(tr("HDRI images"), &["hdr", "exr", "png", "jpg", "jpeg", "tif", "tiff"])
+                        .pick_file()
+                    {
+                        e.path = path.to_string_lossy().into_owned();
+                        e.enabled = true;
+                    }
+                }
+            });
+            ui.label(if e.path.is_empty() { tr("No file selected") } else { e.path.as_str() });
+            num(ui, &mut e.strength, 0.0..=10.0, "Brightness", "Linear radiance multiplier for the environment.");
+            num(ui, &mut e.rotation, -180.0..=180.0, "Rotation, °", "Rotation of the panorama around the vertical axis.");
+            ui.checkbox(&mut e.background, tr("Visible background"));
+            ui.checkbox(&mut e.lighting, tr("Environment lighting"));
+        });
+
         section(ui, "Sun", true, |ui| {
             let a = &mut s.sun;
             num(ui, &mut a.elevation, -8.0..=90.0, "Height above the horizon, °", "Below 6° it is sunset.");
@@ -739,6 +990,14 @@ impl App {
             num(ui, &mut c.alt, 2.0..=20000.0, "Camera altitude, m", "");
             num(ui, &mut c.x, -60000.0..=60000.0, "Position X, m", "");
             num(ui, &mut c.z, -60000.0..=60000.0, "Position Z, m", "More negative is farther from the cloud.");
+            if c.projection == Projection::Perspective {
+                ui.checkbox(&mut c.dof, tr("Depth of field"));
+                if c.dof {
+                    num(ui, &mut c.focus_distance, 1.0..=100000.0, "Focus distance, m", "Distance to the sharp plane.");
+                    num(ui, &mut c.aperture, 0.0..=1.0, "Aperture / bokeh", "Relative lens opening; the lens radius is scaled for cloud-scale scenes.");
+                    int(ui, &mut c.bokeh_blades, 0..=16, "Bokeh blades (0 = circle)", "Three to sixteen blades make a polygonal aperture.");
+                }
+            }
         });
 
         section(ui, "Frame quality", true, |ui| {
@@ -822,10 +1081,18 @@ impl App {
             self.dirty = true;
         }
         self.video_ui(ui);
+        self.batch_ui(ui);
     }
 
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
+            let can_edit = self.batch_active.is_none() && !self.final_running();
+            if ui.add_enabled(can_edit && self.history.can_undo(), egui::Button::new(tr("Undo"))).clicked() {
+                self.undo();
+            }
+            if ui.add_enabled(can_edit && self.history.can_redo(), egui::Button::new(tr("Redo"))).clicked() {
+                self.redo();
+            }
             if let Some(f) = &self.film {
                 if ui.button(RichText::new(tr("Stop")).strong()).clicked() {
                     f.state.stop();
@@ -835,7 +1102,11 @@ impl App {
             let run = self.running();
             if self.final_running() {
                 if ui.button(RichText::new(tr("Stop")).strong()).clicked() {
-                    self.stop();
+                    if self.batch_active.is_some() {
+                        self.stop_batch();
+                    } else {
+                        self.stop();
+                    }
                 }
             } else {
                 let b = egui::Button::new(RichText::new(tr("Render")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(30, 100, 180));
@@ -886,7 +1157,7 @@ impl App {
                     }
                 }
             }
-            ui.checkbox(&mut self.autosave, tr("Autosave")).on_hover_text(tr("Finished frames are written as PNG and EXR to the renders folder next to the program, together with their settings (JSON)."));
+            ui.checkbox(&mut self.autosave, tr("Autosave")).on_hover_text(tr("Finished and stopped partial frames are written as PNG and EXR to the renders folder next to the program, together with their settings (JSON)."));
             ui.separator();
             ui.checkbox(&mut self.fit, tr("Fit"));
             if !self.fit {
@@ -916,6 +1187,10 @@ impl App {
                 " ".into()
             };
             ui.label(t);
+            let environment_error = p.environment_error.lock().unwrap().clone();
+            if let Some(e) = environment_error {
+                ui.colored_label(Color32::from_rgb(240, 170, 90), trf("Could not open the file: {}", &[&e]));
+            }
         } else if let Some(f) = &self.flight {
             if let Some(b) = f.building() {
                 ui.add(egui::ProgressBar::new(b).text(trf("Building clouds {}%", &[&(b * 100.0).round()])));
@@ -924,6 +1199,7 @@ impl App {
                 ui.label(t);
             }
             ui.label(match &self.shot {
+                Some(Shot { environment_error: Some(e), .. }) => trf("Could not open the file: {}", &[&e]),
                 Some(Shot { error: Some(e), .. }) => trf("The GPU is not used: {}", &[&e]),
                 Some(Shot { card: Some((n, k)), .. }) => trf("CPU {}% + {} {}%", &[&((1.0 - k) * 100.0).round(), n, &(k * 100.0).round()]),
                 _ => " ".into(),
@@ -959,6 +1235,9 @@ impl App {
                     "{}: {} / {} samples, elapsed {}, up to {} left, {}% of the frame active",
                     &[&kind, &pass, &target, &hms(el), &left, &act],
                 )));
+            }
+            if let Some(e) = j.prog.environment_error.lock().unwrap().clone() {
+                ui.colored_label(Color32::from_rgb(240, 170, 90), trf("Could not open the file: {}", &[&e]));
             }
             let (c, g) = (j.prog.cpu_samples.load(Relaxed), j.prog.gpu_samples.load(Relaxed));
             let error = j.prog.gpu_error.lock().unwrap().clone();
@@ -1061,16 +1340,39 @@ impl eframe::App for App {
         if let Some(m) = self.saved.lock().unwrap().take() {
             self.msg = m;
         }
+        if !ctx.wants_keyboard_input() && self.batch_active.is_none() {
+            let (undo, redo) = ctx.input(|i| {
+                let command = i.modifiers.command;
+                (
+                    command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
+                    command && ((i.key_pressed(egui::Key::Z) && i.modifiers.shift) || i.key_pressed(egui::Key::Y)),
+                )
+            });
+            if undo {
+                self.undo();
+            } else if redo {
+                self.redo();
+            }
+        }
         self.realtime(ctx);
         self.watch_video(ctx);
-        while let Ok(d) = self.rx.try_recv() {
+        while let Ok(message) = self.rx.try_recv() {
             self.busy = false;
-            // Do not show the result of a cancelled render over the new one.
-            if self.flight.is_none() && self.film.is_none() && self.job.as_ref().is_some_and(|j| j.id == d.job) {
-                let mut d = d;
-                let img = std::mem::take(&mut d.img);
-                self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
-                self.shown = Some(d);
+            match message {
+                DevelopMessage::Ready(mut d) => {
+                    // Do not show the result of a cancelled render over the new one.
+                    if self.flight.is_none() && self.film.is_none() && self.job.as_ref().is_some_and(|j| j.id == d.job) {
+                        let img = std::mem::take(&mut d.img);
+                        self.tex = Some(ctx.load_texture("frame", img, egui::TextureOptions::LINEAR));
+                        self.shown = Some(d);
+                    }
+                }
+                DevelopMessage::Failed { job, error } => {
+                    if self.job.as_ref().is_some_and(|j| j.id == job) {
+                        self.dirty = false;
+                        self.msg = (trf("Render error: {}", &[&error]), true);
+                    }
+                }
             }
         }
 
@@ -1137,7 +1439,7 @@ impl eframe::App for App {
         let stale = self.previewed.as_ref() != Some(&cmp);
         // A frame that finished a moment ago is not processed yet: a preview must not replace it unsaved.
         let pending = self.job.as_ref().is_some_and(|j| !j.preview && j.took.is_none());
-        if self.live && !pending && stale && self.flight.is_none() && self.film.is_none() {
+        if self.live && !pending && stale && self.flight.is_none() && self.film.is_none() && self.batch_active.is_none() {
             let quiet = self.changed_at.elapsed() > Duration::from_millis(250);
             if self.previewed.is_none() || quiet {
                 self.start(true, ctx);
@@ -1158,6 +1460,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
+        self.watch_batch(ctx);
+        self.record_settings();
         self.autosave_frame(ctx);
     }
 
@@ -1243,6 +1547,28 @@ mod tests {
         assert!(s.pixels.iter().all(|c| *c == Color32::from_rgb(100, 50, 25)));
         // Sizes that do not divide evenly keep their last row and column.
         assert_eq!(fit_texture(img(101, 33), 40).size, [34, 11]);
+    }
+
+    #[test]
+    fn develop_panics_become_error_messages() {
+        let result = catch_panic(|| -> () { panic!("develop test") });
+        assert_eq!(result.unwrap_err(), "develop test");
+    }
+
+    #[test]
+    fn partial_render_has_samples_before_the_first_full_pass() {
+        let p = Progress::default();
+        assert!(!has_render_samples(&p));
+        p.cpu_samples.store(1, Relaxed);
+        assert!(has_render_samples(&p));
+    }
+
+    #[test]
+    fn preview_preserves_extreme_aspect_ratios() {
+        assert_eq!(preview_dimensions(1920, 1080), (480, 270));
+        assert_eq!(preview_dimensions(32768, 1), (480, 1));
+        assert_eq!(preview_dimensions(1, 32768), (1, 480));
+        assert_eq!(preview_dimensions(320, 200), (320, 200));
     }
 
     #[test]

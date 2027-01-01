@@ -29,6 +29,19 @@ struct Want {
     size: [usize; 2],
 }
 
+/// Evolution changes only a phase, not the layer's shape parameters. Such
+/// changes must not be debounced or cancel an already running voxel bake:
+/// animation playback supplies a new phase on every display update.
+fn hard_layer_change(a: &Settings, b: &Settings) -> bool {
+    a.layers.len() != b.layers.len()
+        || a.layers.iter().zip(&b.layers).any(|(a, b)| {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            a.evolution_phase = 0.0;
+            b.evolution_phase = 0.0;
+            a != b
+        })
+}
+
 /// A finished picture.
 pub struct Shot {
     pub w: usize,
@@ -39,6 +52,8 @@ pub struct Shot {
     /// Name of the card in use and its part of the work, 0..1.
     pub card: Option<(String, f32)>,
     pub error: Option<String>,
+    /// An HDRI could not be read; the procedural sky is used as a fallback.
+    pub environment_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,8 +99,9 @@ impl Flight {
         if w.as_ref() == Some(&new) {
             return;
         }
-        if w.as_ref().is_some_and(|w| w.s.layers != s.layers) {
-            // The clouds being built are already outdated.
+        if w.as_ref().is_some_and(|w| hard_layer_change(&w.s, s)) {
+            // The clouds being built are already outdated. A phase-only
+            // evolution is allowed to finish so playback can keep advancing.
             self.all.prog.lock().unwrap().cancel.store(true, Relaxed);
         }
         *w = Some(new);
@@ -131,6 +147,7 @@ fn work(all: &Shared, cache: &Mutex<Cache>, ready: &(dyn Fn() + Sync)) {
     let mut sum = Sum::default();
     let mut old: Option<Want> = None;
     let mut scene: Option<Scene> = None;
+    let mut environment_error = None;
     // Pixels per second, measured.
     let mut speed = 1.0e6f32;
     let mut size = (0, 0);
@@ -153,10 +170,10 @@ fn work(all: &Shared, cache: &Mutex<Cache>, ready: &(dyn Fn() + Sync)) {
         let changed = old.as_ref() != Some(&want);
         // While sliders of the clouds move, the old clouds stay; building starts when they rest.
         if let (Some(o), true) = (&old, changed) {
-            if o.s.layers != want.s.layers {
+            if hard_layer_change(&o.s, &want.s) {
                 std::thread::sleep(Duration::from_millis(200));
                 let now = all.want.lock().unwrap().clone().unwrap();
-                if now.s.layers != want.s.layers {
+                if hard_layer_change(&now.s, &want.s) {
                     continue;
                 }
                 want = now;
@@ -197,6 +214,7 @@ fn work(all: &Shared, cache: &Mutex<Cache>, ready: &(dyn Fn() + Sync)) {
             drop(c);
             p.baking.store(false, Relaxed);
             let Some(mut sc) = sc else { continue };
+            environment_error = p.environment_error.lock().unwrap().clone();
             sc.drift = Vec3::new(want.drift[0], 0.0, want.drift[1]);
             scene = Some(sc);
             sum = Sum::default();
@@ -231,6 +249,7 @@ fn work(all: &Shared, cache: &Mutex<Cache>, ready: &(dyn Fn() + Sync)) {
             fps,
             card: fast.card.clone().filter(|_| fast.live.error.is_none()).map(|n| (n, 1.0 - fast.live.cpu_share())),
             error: fast.live.error.clone(),
+            environment_error: environment_error.clone(),
         });
         ready();
     }

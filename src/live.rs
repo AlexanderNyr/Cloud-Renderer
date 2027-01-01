@@ -2,10 +2,12 @@
 //! Sunlight and skylight inside the clouds come from a coarse grid of optical depths, and multiple scattering
 //! from a formula fitted to the path tracer. Runs on the CPU or on the GPU (`live.wgsl`) with the same result.
 use crate::atmosphere::{Atmosphere, DirectionalLight, AIR};
+use crate::environment::EnvironmentMap;
 use crate::gpu::{self, scene_data, Gpu};
 use crate::noise::lerp;
 use crate::render::{Hdr, Scene};
-use crate::settings::{Device, GroundKind, Projection, Quality};
+use crate::rng::Rng;
+use crate::settings::{Device, Environment, GroundKind, Projection, Quality};
 use crate::volume::Volume;
 use glam::{IVec3, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
@@ -256,6 +258,7 @@ struct Card {
     sun: Vec3,
     moon: Option<Vec3>,
     air: Option<Arc<Atmosphere>>,
+    environment: (Environment, Option<Arc<EnvironmentMap>>),
     heap: Option<wgpu::Buffer>,
     light: Option<wgpu::Buffer>,
 }
@@ -267,6 +270,9 @@ pub struct Live {
     sun: Vec3,
     moon: Option<Vec3>,
     sky: Option<(Arc<Atmosphere>, Vec3, Vec3)>,
+    /// Configuration and identity of the loaded map, used to invalidate the
+    /// precomputed realtime sky when an HDRI changes.
+    environment: (Environment, Option<Arc<EnvironmentMap>>),
     card: Option<Card>,
     /// Share of the rows given to the CPU when both work.
     share: Option<f32>,
@@ -277,6 +283,16 @@ pub struct Live {
 
 impl Live {
     fn prepare(&mut self, sc: &Scene, index: u32) -> View {
+        let env_same = self.environment.0 == sc.s.environment
+            && match (&self.environment.1, &sc.environment) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        self.environment = (sc.s.environment.clone(), sc.environment.clone());
+        if !env_same {
+            self.sky = None;
+        }
         let sun = sc.atm.sun_dir;
         let moon = sc.moon_light().map(|light| light.direction);
         let same = self.grids.len() == sc.vols.len() && self.grids.iter().zip(&sc.vols).all(|(g, v)| Arc::ptr_eq(&g.vol, v));
@@ -302,7 +318,7 @@ impl Live {
                     .map(|i| {
                         let y = (i as f32 + 0.5) / n as f32;
                         let (r, a) = ((1.0 - y * y).sqrt(), i as f32 * 2.399_963);
-                        sc.atm.env(Vec3::new(r * a.cos(), y * s, r * a.sin()))
+                        sc.environment_mean(Vec3::new(r * a.cos(), y * s, r * a.sin()))
                     })
                     .sum::<Vec3>()
                     / n as f32
@@ -453,13 +469,14 @@ impl Live {
 
     fn pixel(&self, sc: &Scene, v: &View, x: usize, y: usize) -> Vec4 {
         let (px, py) = (x as f32 + v.jitter.x, y as f32 + v.jitter.y);
-        let Some(d) = sc.camera_ray(px, py) else { return Vec4::ZERO };
+        let mut rng = Rng::new((y * v.w + x) as u64 + 1, (v.index as u64) ^ 0xD06F);
+        let Some((camera_o, d)) = sc.camera_ray_lens(px, py, &mut rng) else { return Vec4::ZERO };
         let far = sc.max_dist.min(FAR);
         // `ground_hit` and `end` are both in meters.  Kilometers are used
         // only at the atmospheric lookup boundary below.
-        let land = sc.earth.ground_hit(sc.pos, d);
+        let land = sc.earth.ground_hit(camera_o, d);
         let end = land.unwrap_or(far).min(far);
-        let o = sc.pos - sc.drift_vector();
+        let o = camera_o - sc.drift_vector();
         let jit = noise(x as u32, y as u32, v.index);
 
         // Clouds: light, transmittance and the mean distance of every volume.
@@ -537,11 +554,19 @@ impl Live {
         }
         if tr > 0.0 {
             let (ta, la) = self.air(v, px, py, land.map_or(1200.0, |t| t * 1e-3));
-            let back = match land {
-                Some(t) => ta * self.ground(sc, v, d, t),
-                None => ta * sc.celestial(d),
-            };
-            l += (back + la) * tr;
+            match land {
+                Some(t) => {
+                    let back = ta * self.ground(sc, v, camera_o, d, t);
+                    l += (back + la) * tr;
+                }
+                None if sc.hdri_background() => {
+                    l += (ta * sc.hdri_sample(d) + la) * tr;
+                }
+                None => {
+                    let back = ta * sc.celestial(d);
+                    l += (back + la) * tr;
+                }
+            }
         }
         l.extend(1.0)
     }
@@ -574,8 +599,8 @@ impl Live {
         (l, tr)
     }
 
-    fn ground(&self, sc: &Scene, v: &View, d: Vec3, dist: f32) -> Vec3 {
-        let mut p = sc.pos + d * dist;
+    fn ground(&self, sc: &Scene, v: &View, origin: Vec3, d: Vec3, dist: f32) -> Vec3 {
+        let mut p = origin + d * dist;
         p.y = sc.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
         let dep = self.depths(p - sc.drift_vector());
         let sun = self.sun;
@@ -651,7 +676,7 @@ impl Live {
         let pipe = gpu.live()?;
         let (dev, queue) = gpu.device();
         if !card.as_ref().is_some_and(|c| Arc::ptr_eq(&c.gpu, gpu)) {
-            *card = Some(Card { gpu: gpu.clone(), vols: vec![], sun: Vec3::ZERO, moon: None, air: None, heap: None, light: None });
+            *card = Some(Card { gpu: gpu.clone(), vols: vec![], sun: Vec3::ZERO, moon: None, air: None, environment: Default::default(), heap: None, light: None });
         }
         let card = card.as_mut().unwrap();
         let (params, heap) = scene_data(sc);
@@ -667,9 +692,16 @@ impl Live {
             card.sun = self.sun;
             card.moon = self.moon;
         }
-        if !same || !card.air.as_ref().is_some_and(|a| Arc::ptr_eq(a, &sc.atm)) {
+        let env_same = card.environment.0 == sc.s.environment
+            && match (&card.environment.1, &sc.environment) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        if !same || !card.air.as_ref().is_some_and(|a| Arc::ptr_eq(a, &sc.atm)) || !env_same {
             card.heap = Some(gpu.storage("tables", bytemuck::cast_slice(&heap))?);
             card.air = Some(sc.atm.clone());
+            card.environment = (sc.s.environment.clone(), sc.environment.clone());
         }
         card.vols = sc.vols.clone();
         let vox = gpu.voxels(&sc.vols)?;

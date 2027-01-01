@@ -35,6 +35,9 @@ struct Params {
     exact_orders: u32, diffuse_order: u32, max_bounces: u32, steps: u32,
     god_rays: u32, transparent_bg: u32, show_disk: u32, ocean: u32,
     trans_at: u32, ms_at: u32, moon_ms_at: u32, env_at: u32, nvol: u32,
+    lens: vec4<f32>,
+    hdri_size: vec4<u32>,
+    hdri_xform: vec4<f32>,
     earth_a: vec4<f32>, earth_b: vec4<f32>, earth_c: vec4<f32>, earth_d: vec4<f32>,
     vols: array<Vol>,
 }
@@ -74,6 +77,8 @@ struct Sky {
 
 var<private> rs: vec2<u32>;
 var<private> s: Slot;
+// Origin of the current primary ray; a thin lens can move it off the camera centre.
+var<private> camera_o: vec3<f32>;
 
 // ---------------------------------------------------------------- random numbers
 
@@ -414,7 +419,32 @@ fn segment(o: vec3<f32>, d: vec3<f32>, dist: f32, steps: u32) -> Seg {
     }
     return Seg(t, sun_single + moon_single + multi);
 }
+fn hdri_texel(at: u32, w: u32, h: u32, x: i32, y: i32) -> vec3<f32> {
+    let xx = u32(((x % i32(w)) + i32(w)) % i32(w));
+    let yy = u32(min(max(y, 0), i32(h) - 1));
+    return lut(at + (yy * w + xx) * 3u);
+}
+fn hdri_sample(d: vec3<f32>) -> vec3<f32> {
+    let w = P.hdri_size.y;
+    let h = P.hdri_size.z;
+    if w == 0u || h == 0u || dot(d, d) < 1e-20 { return vec3(0.0); }
+    let dn = normalize(d);
+    let az = atan2(dn.x, dn.z) + P.hdri_xform.x;
+    let el = asin(clamp(dn.y, -1.0, 1.0));
+    let u = fract(az / TAU + 0.5) * f32(w) - 0.5;
+    let v = (0.5 - el / PI) * f32(h) - 0.5;
+    let x = floor(u);
+    let y = floor(v);
+    let xi = i32(x);
+    let yi = i32(y);
+    let fx = u - x;
+    let fy = v - y;
+    let a = mix(hdri_texel(P.hdri_size.x, w, h, xi, yi), hdri_texel(P.hdri_size.x, w, h, xi + 1, yi), fx);
+    let b = mix(hdri_texel(P.hdri_size.x, w, h, xi, yi + 1), hdri_texel(P.hdri_size.x, w, h, xi + 1, yi + 1), fx);
+    return mix(a, b, fy) * P.hdri_xform.y;
+}
 fn env_at(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    if (P.hdri_size.w & 1u) != 0u { return hdri_sample(d); }
     let ad = earth_rotate_direction(vec3(0.0), p, d);
     let v = asin(clamp(ad.y, -1.0, 1.0)) / (PI * 0.5);
     let y = (sign(v) * sqrt(abs(v)) * 0.5 + 0.5) * f32(EH - 1u);
@@ -862,6 +892,7 @@ fn continue_with(h: Hit) {
 fn camera_ray(x: f32, y: f32) -> vec4<f32> {
     let w = f32(job.w);
     let h = f32(job.h);
+    camera_o = P.pos;
     var d: vec3<f32>;
     if P.projection == 0u {
         d = normalize(vec3((2.0 * x / w - 1.0) * P.fov_k, (1.0 - 2.0 * y / h) * P.fov_k * h / w, 1.0));
@@ -880,7 +911,25 @@ fn camera_ray(x: f32, y: f32) -> vec4<f32> {
         let e = (0.5 - y / h) * PI;
         d = vec3(cos(e) * sin(a), sin(e), cos(e) * cos(a));
     }
-    return vec4(P.cam_x * d.x + P.cam_y * d.y + P.cam_z * d.z, 1.0);
+    var world = P.cam_x * d.x + P.cam_y * d.y + P.cam_z * d.z;
+    if P.lens.w > 0.5 && P.projection == 0u && P.lens.x > 0.0 {
+        let radius = P.lens.y * P.lens.x * 0.01;
+        let phi = TAU * rnd();
+        let u = sqrt(rnd());
+        let blades = u32(P.lens.z);
+        var boundary = 1.0;
+        if blades >= 3u {
+            let segment = TAU / f32(blades);
+            let local = (phi % segment) - segment * 0.5;
+            boundary = cos(PI / f32(blades)) / max(cos(local), 0.2);
+        }
+        let offset = (P.cam_x * cos(phi) + P.cam_y * sin(phi)) * (radius * u * boundary);
+        let o = P.pos + offset;
+        let delta = P.pos + world * P.lens.y - o;
+        if dot(delta, delta) > 1e-12 { world = normalize(delta); }
+        camera_o = o;
+    }
+    return vec4(world, 1.0);
 }
 
 // Takes the next sample and traces it up to the first collision. false: nothing left to take.
@@ -908,7 +957,7 @@ fn start() -> bool {
     let cr = camera_ray(f32(x) + jx, f32(y) + jy);
     if cr.w == 0.0 { finish(0.0); return true; }
     let d = cr.xyz;
-    let o = P.pos;
+    let o = camera_o;
     let ad = earth_rotate_direction(vec3(0.0), o, d);
     let lim = limits(earth_height(o) * 1e-3, ad.y);
     let land_dist = ground_hit(o, d);
@@ -941,7 +990,12 @@ fn start() -> bool {
         continue_with(collide(p, b.dir, P.max_dist, 0u));
         return true;
     }
-    s.l += s.beta * celestial(d);
+    if (P.hdri_size.w & 2u) != 0u {
+        // Replace the background, retaining atmospheric in-scattering and transmittance.
+        s.l += s.beta * hdri_sample(d);
+    } else {
+        s.l += s.beta * celestial(d);
+    }
     finish(1.0);
     return true;
 }

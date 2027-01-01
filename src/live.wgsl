@@ -292,7 +292,7 @@ fn mirror(p: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> vec4<f32> {
 }
 fn schlick(c: f32) -> f32 { let q = 1.0 - c; return 0.02 + 0.98 * q * q * q * q * q; }
 fn live_ground(d: vec3<f32>, dist: f32) -> vec3<f32> {
-    var p = P.pos + d * dist;
+    var p = camera_o + d * dist;
     p.y = earth_surface_y(p) + 0.5;
     let dep = depths(p);
     let sun = P.sun_dir;
@@ -358,7 +358,7 @@ fn live_pixel(x: u32, y: u32) -> vec4<f32> {
     let cr = camera_ray(px.x, px.y);
     if cr.w == 0.0 { return vec4(0.0); }
     let d = cr.xyz;
-    let land = ground_hit(P.pos, d);
+    let land = ground_hit(camera_o, d);
     let end = min(select(F.far, land, land >= 0.0), F.far);
     var h = (x * 0x8DA6B343u) ^ (y * 0xD8163841u) ^ (F.index * 0xCB1AB31Fu);
     h = (h ^ (h >> 16u)) * 0x7FEB352Du;
@@ -369,7 +369,7 @@ fn live_pixel(x: u32, y: u32) -> vec4<f32> {
     let n = u32(F.count);
     for (var i = 0u; i < n; i++) {
         // Sorted by distance as they come.
-        let p = march(i, P.pos, d, end, jit);
+        let p = march(i, camera_o, d, end, jit);
         var j = i;
         while j > 0u && parts[j - 1u].t > p.t { parts[j] = parts[j - 1u]; j--; }
         parts[j] = p;
@@ -386,9 +386,15 @@ fn live_pixel(x: u32, y: u32) -> vec4<f32> {
     if tr > 0.0 {
         let a = air(px, select(AIR_KM, land * 1e-3, land >= 0.0));
         var back = vec3(0.0);
-        if land >= 0.0 { back = a.t * live_ground(d, land); }
-        else { back = a.t * celestial(d); }
-        l += (back + a.l) * tr;
+        if land >= 0.0 {
+            back = a.t * live_ground(d, land);
+            l += (back + a.l) * tr;
+        } else if (P.hdri_size.w & 2u) != 0u {
+            l += (a.t * hdri_sample(d) + a.l) * tr;
+        } else {
+            back = a.t * celestial(d);
+            l += (back + a.l) * tr;
+        }
     }
     return vec4(l, 1.0);
 }
@@ -398,5 +404,7 @@ fn live(@builtin(global_invocation_id) id: vec3<u32>) {
     // `per_pass` holds the first row of the strip.
     let y = id.y + job.per_pass;
     if id.x >= job.w || y >= job.h { return; }
+    // The lens uses the same per-pixel stochastic stream as the path tracer.
+    seed_rng(vec4(id.x, id.y, F.index, 0x9E3779B9u));
     picture[y * job.w + id.x] = live_pixel(id.x, y);
 }

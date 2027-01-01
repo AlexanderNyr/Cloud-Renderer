@@ -250,33 +250,34 @@ format and round-trip already exist (see §11).
 - ✅ Tone mapping: AgX, ACES, Filmic (Hable), Reinhard, Linear (`ToneMap` enum, `post::develop`).
 - ✅ Denoiser (`post::denoise`, `post.denoise` strength).
 - ✅ Auto-exposure + EV, temperature/tint, contrast, saturation, bloom, vignette, grain (`Post`).
-- ✅ Project file = `Settings` JSON (load via `--settings`/GUI autosave; `--dump` to save).
+- ✅ Project file = `Settings` JSON (explicit GUI Save/Load, `--settings`, autosave; `--dump` to save).
+- ✅ Undo/redo and sequential batch render queue in the window.
 - ✅ Realtime preview (ray-march `live.rs`) + video creation with resume.
 - ✅ CPU+GPU `both` mode with async GPU overlap (works; see §8).
 - ✅ 7 cloud kinds, multi-layer `Vec<CloudLayer>`, 9 realtime scene presets, 5 quality presets.
 
+**Implemented environment and camera features (expanded renderer patch):**
+- ✅ **HDRI environment lighting** (`environment.rs`): Radiance HDR/OpenEXR/LDR equirectangular loading,
+  background/lighting switches, rotation and linear strength; integrated in path tracing and realtime.
+- ✅ **Depth of field / bokeh:** perspective thin-lens rays, focus/aperture/blade controls, CPU/GPU/realtime;
+  circle or 3–16 blade bokeh. Other projections retain pinhole rays.
+- ✅ **Evolving cloud shape:** per-layer `evolution_phase`, animated `animation.evolution`; phase-driven density
+  and primitive-envelope evolution with phase-aware voxel cache invalidation.
+- ✅ **Keyframe animation UI** beyond orbit/sun-move/drift remains outside this expanded patch.
+
 **Still missing for a "professional" program (the roadmap, §15):**
-- ❌ Explicit GUI **Save / Load project** dialog + **undo/redo** (format exists, UI doesn't).
-- ❌ **HDRI environment lighting** (only procedural sky + sun; no map loading).
-- ❌ **Camera realism:** depth-of-field / bokeh, focus distance (no aperture in `Camera`),
-  although exposure already exists.
 - ❌ **Keyframe animation UI** beyond orbit/sun-move/drift (keys exist in schema, GUI minimal).
-- ❌ **Evolving cloud shape** over time (clouds are fixed per render; only drift translates).
-- ❌ **Distribution:** installer, code signing (SmartScreen warns on unsigned exe), release
-  tags, auto-update, user manual.
-- ❌ **Batch render queue** / headless server mode.
-- ⚠️ JPEG + transparency handling; preview `max(16)` distorts extreme aspect ratios;
-  primitive wider than domain can enter a bin twice; develop-thread panic can leave
-  `busy=true` (see §12).
+- ❌ **Distribution:** installer, code signing (SmartScreen warns on unsigned exe), auto-update,
+  user manual. Release tags and Windows artifacts are handled by CI.
 
 ---
 
-## 12. Known issues / review candidates (unaddressed)
+## 12. Known issues / review candidates (core fixes and remaining review)
 
-- GUI stop **before the first full pass** saves nothing (no autosave of partial).
-- A **panic in the develop thread** can leave `App.busy = true` (stuck UI).
-- **JPEG + alpha** edge cases; **preview `max(16)`** distorts extreme aspect ratios.
-- A primitive **wider than the domain** can be inserted into a bin twice.
+- GUI stop **before the first full pass** now autosaves a partial frame when samples exist.
+- A **panic in the develop thread** now sends an error completion instead of leaving `App.busy = true`.
+- **JPEG + alpha** is flattened onto white; **preview scaling** preserves extreme aspect ratios.
+- A primitive **wider than the domain** is deduplicated in periodic bins.
 - README once claimed the renderer was "not CI-tested" — the workflow now does test;
   update that wording if still present.
 - The `dirty` flag was fixed (v1.4.0) to clear when there is no job / when a flight or
@@ -318,19 +319,17 @@ a step that copies `assets/OPENH264-LICENSE.txt` next to the binaries.
 
 ---
 
-## 15. Roadmap to "professional" (agreed directions, not yet started)
+## 15. Roadmap to "professional" (remaining work)
 
-The owner deferred a specific pick; these are the candidate workstreams, in suggested
-priority order. Each should be its own version with tests + a Windows rebuild:
+The core workflow patch and the expanded HDRI/DOF/evolution patch are implemented and
+validated with release tests. The remaining candidate workstreams are:
 
-1. **Production workflow** — explicit Save/Load project dialog, autosave of partial,
-   undo/redo, batch render queue. (Biggest daily-use gap; the JSON format already exists.)
-2. **Output quality** — HDRI environment lighting; close the remaining post edge cases
-   (JPEG+alpha, aspect distortion). (EXR/HDR, ACES/AgX, denoiser already done.)
-3. **Camera & realism** — depth-of-field/bokeh, focus distance, keyframe animation UI,
-   evolving cloud shape over time.
-4. **Distribution** — installer, code signing (kill SmartScreen), release tags,
-   auto-update, user manual.
+1. **Keyframe animation UI** — the schema and video interpolation exist, but the GUI
+   still offers only the minimal view list beyond orbit, Sun movement and drift.
+2. **Distribution** — installer, code signing (kill SmartScreen), release tags,
+   auto-update and user manual. Do not push, tag or create a release as part of the patch work.
+3. **Hardware validation** — release tests use CPU and software Vulkan here; repeat the
+   GPU/realtime comparisons on physical devices before publishing a new binary.
 
 When implementing any of these, extend `settings.rs` (data + `sanitize`), add a GUI widget
 in `src/bin/gui.rs` and a CLI flag/`-set` path, and add a round-trip test in the suite.

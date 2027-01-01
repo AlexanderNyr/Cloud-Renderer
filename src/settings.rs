@@ -68,6 +68,9 @@ pub struct CloudLayer {
     pub absorption: f32,
     /// Voxels along the longest side.
     pub voxels: u32,
+    /// Phase of the procedural shape evolution. Video animation advances this
+    /// value; keeping it in the layer makes every rendered phase cacheable.
+    pub evolution_phase: f32,
 }
 
 impl Default for CloudLayer {
@@ -101,6 +104,7 @@ impl Default for CloudLayer {
             adiabatic: 0.6,
             absorption: 0.0,
             voxels: 512,
+            evolution_phase: 0.0,
         }
     }
 }
@@ -250,6 +254,29 @@ impl Default for Ground {
     }
 }
 
+/// An equirectangular HDR environment. The image is loaded when a scene is
+/// built, so project files stay small and can refer to an external HDRI.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Environment {
+    pub enabled: bool,
+    /// Path to a Radiance HDR, OpenEXR, or an LDR equirectangular image.
+    pub path: String,
+    /// Linear radiance multiplier.
+    pub strength: f32,
+    /// Rotation around the vertical axis, degrees.
+    pub rotation: f32,
+    /// Replace the procedural sky visible to primary camera rays.
+    pub background: bool,
+    /// Use the image for secondary-ray and realtime environment lighting.
+    pub lighting: bool,
+}
+impl Default for Environment {
+    fn default() -> Self {
+        Environment { enabled: false, path: String::new(), strength: 1.0, rotation: 0.0, background: true, lighting: true }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Camera {
@@ -261,10 +288,22 @@ pub struct Camera {
     pub roll: f32,
     pub fov: f32,
     pub projection: Projection,
+    /// Thin-lens depth of field, currently for perspective projection.
+    pub dof: bool,
+    /// Distance to the sharp plane, metres.
+    pub focus_distance: f32,
+    /// Relative aperture opening. The lens radius is scaled to the focus
+    /// distance so the effect remains useful at cloud-scale distances.
+    pub aperture: f32,
+    /// 0 is a circular aperture; 3..16 gives a polygonal bokeh shape.
+    pub bokeh_blades: u32,
 }
 impl Default for Camera {
     fn default() -> Self {
-        Camera { x: 0.0, alt: 300.0, z: -4300.0, yaw: 0.0, pitch: 18.0, roll: 0.0, fov: 45.0, projection: Projection::Perspective }
+        Camera {
+            x: 0.0, alt: 300.0, z: -4300.0, yaw: 0.0, pitch: 18.0, roll: 0.0, fov: 45.0,
+            projection: Projection::Perspective, dof: false, focus_distance: 4300.0, aperture: 0.1, bokeh_blades: 0,
+        }
     }
 }
 
@@ -355,6 +394,9 @@ pub struct Animation {
     /// Speed of the clouds, m per second of the video, and the direction they move in.
     pub drift: f32,
     pub drift_dir: f32,
+    /// Procedural shape evolution, phase units per second of the video.
+    /// Zero keeps the cloud geometry fixed; phase-keyed voxel rebuilds are used.
+    pub evolution: f32,
     /// Ray marching instead of path tracing.
     pub fast: bool,
     /// Passes per frame of the fast render.
@@ -365,7 +407,7 @@ impl Default for Animation {
     fn default() -> Self {
         Animation {
             seconds: 10.0, fps: 24, keys: vec![], orbit: 0.0, sun_move: 0.0, drift: 0.0, drift_dir: 90.0,
-            fast: true, passes: 8, keep_frames: false,
+            evolution: 0.0, fast: true, passes: 8, keep_frames: false,
         }
     }
 }
@@ -378,6 +420,7 @@ pub struct Settings {
     pub sky: SkyCfg,
     pub atmosphere: Atmosphere,
     pub ground: Ground,
+    pub environment: Environment,
     pub camera: Camera,
     pub quality: Quality,
     pub post: Post,
@@ -391,6 +434,7 @@ impl Default for Settings {
             sky: Default::default(),
             atmosphere: Default::default(),
             ground: Default::default(),
+            environment: Default::default(),
             camera: Default::default(),
             quality: Default::default(),
             post: Default::default(),
@@ -462,6 +506,10 @@ impl Settings {
                 roll: mix(&|k| k.camera.roll, true),
                 fov: mix(&|k| k.camera.fov, false),
                 projection: a.keys[0].camera.projection,
+                dof: a.keys[0].camera.dof,
+                focus_distance: mix(&|k| k.camera.focus_distance, false),
+                aperture: mix(&|k| k.camera.aperture, false),
+                bokeh_blades: a.keys[0].camera.bokeh_blades,
             };
             s.sun.elevation = mix(&|k| k.sun_elevation, false);
             s.sun.azimuth = mix(&|k| k.sun_azimuth, true);
@@ -477,6 +525,12 @@ impl Settings {
             let (x, z) = (c.x - px, c.z - pz);
             (c.x, c.z) = (px + x * cs + z * sn, pz - x * sn + z * cs);
             c.yaw += a.orbit * u;
+        }
+        if a.evolution != 0.0 {
+            let phase = a.evolution * a.seconds * u;
+            for layer in &mut s.layers {
+                layer.evolution_phase += phase;
+            }
         }
         s.sanitize();
         let way = a.drift * a.seconds * u;
@@ -527,6 +581,7 @@ impl Settings {
             lim(&mut l.adiabatic, 0.0, 1.0);
             lim(&mut l.absorption, 0.0, 1.0);
             l.voxels = l.voxels.clamp(32, 8192);
+            lim(&mut l.evolution_phase, -1_000_000.0, 1_000_000.0);
         }
         let a = &mut self.sun;
         lim(&mut a.elevation, -90.0, 90.0);
@@ -558,6 +613,12 @@ impl Settings {
         lim(&mut g.wind, 0.0, 100.0);
         lim(&mut g.waves, 0.0, 1.2);
         rgb(&mut g.water_color, 1.0);
+        let e = &mut self.environment;
+        lim(&mut e.strength, 0.0, 1e6);
+        lim(&mut e.rotation, -3600.0, 3600.0);
+        if e.path.len() > 4096 {
+            e.path.truncate(4096);
+        }
         let c = &mut self.camera;
         lim(&mut c.x, -1e6, 1e6);
         lim(&mut c.alt, 1.0, 90_000.0);
@@ -566,6 +627,9 @@ impl Settings {
             lim(v, -3600.0, 3600.0);
         }
         lim(&mut c.fov, 1.0, 170.0);
+        lim(&mut c.focus_distance, 1.0, 10_000_000.0);
+        lim(&mut c.aperture, 0.0, 1.0);
+        c.bokeh_blades = c.bokeh_blades.clamp(0, 16);
         let q = &mut self.quality;
         q.width = q.width.clamp(1, 32768);
         q.height = q.height.clamp(1, 32768);
@@ -603,6 +667,7 @@ impl Settings {
         lim(&mut a.sun_move, -180.0, 180.0);
         lim(&mut a.drift, 0.0, 1e5);
         lim(&mut a.drift_dir, -3600.0, 3600.0);
+        lim(&mut a.evolution, 0.0, 1000.0);
         a.passes = a.passes.clamp(1, 1024);
     }
 }
@@ -714,6 +779,21 @@ mod tests {
             s.quality.gpu = "Radeon \"RX\" 580 / ゲーム".into();
             assert_eq!(Settings::parse(&serde_json::to_string_pretty(&s).unwrap()).unwrap(), s, "{name}");
         }
+    }
+
+    #[test]
+    fn evolution_advances_the_layer_phase() {
+        let mut s = Settings::default();
+        s.animation.seconds = 10.0;
+        s.animation.evolution = 2.0;
+        let (start, _) = s.at(0.0);
+        let (middle, _) = s.at(0.25);
+        let (end, _) = s.at(1.0);
+        assert_eq!(start.layers[0].evolution_phase, 0.0);
+        assert!((middle.layers[0].evolution_phase - 5.0).abs() < 1e-5);
+        assert!((end.layers[0].evolution_phase - 20.0).abs() < 1e-5);
+        s.animation.evolution = 0.0;
+        assert_eq!(s.at(0.75).0.layers[0].evolution_phase, 0.0);
     }
 
     #[test]

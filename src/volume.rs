@@ -14,6 +14,14 @@ const N: usize = B + 1;
 const N3: usize = N * N * N;
 const EMPTY: u32 = u32::MAX;
 pub(crate) const DT: usize = 64;
+
+/// A repeating primitive can reach the same brick through several periodic copies.
+/// Keep one candidate per primitive; evaluating it twice would double its density.
+fn push_bin(bin: &mut Vec<u32>, primitive: u32) {
+    if !bin.contains(&primitive) {
+        bin.push(primitive);
+    }
+}
 /// The table of bricks alone takes gigabytes beyond this.
 const MAX_BRICKS: f64 = (1u64 << 26) as f64;
 
@@ -100,7 +108,7 @@ impl Volume {
                             let near = world_p.c.clamp(a, a + brick);
                             let v = ((near - world_p.c).abs() - m).max(Vec3::ZERO) / world_p.r;
                             if v.length_squared() <= 1.0 {
-                                bins[((c.y * dims.z + c.z) * dims.x + c.x) as usize].push(i as u32);
+                                push_bin(&mut bins[((c.y * dims.z + c.z) * dims.x + c.x) as usize], i as u32);
                             }
                         }
                     }
@@ -461,6 +469,16 @@ mod tests {
 
     fn bake(l: &CloudLayer, k: f32) -> Volume {
         Volume::bake(l, k, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap()
+    }
+
+    #[test]
+    fn periodic_bin_candidates_are_unique() {
+        let mut bin = vec![];
+        push_bin(&mut bin, 4);
+        push_bin(&mut bin, 4);
+        push_bin(&mut bin, 4);
+        push_bin(&mut bin, 5);
+        assert_eq!(bin, [4, 5]);
     }
 
     #[test]

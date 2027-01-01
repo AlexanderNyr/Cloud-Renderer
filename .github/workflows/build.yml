@@ -2,7 +2,8 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    # Accept both the existing 1.4.0 tag and the traditional v1.4.0 form.
+    tags: ["v*", "[0-9]*"]
   pull_request:
 
 jobs:
@@ -47,8 +48,8 @@ jobs:
         with:
           name: CloudRender-Windows
           path: CloudRender-Windows
-      # Pushing a tag such as v1.4.0 publishes a release with the program.
-      - if: startsWith(github.ref, 'refs/tags/v')
+      # Both 1.4.0 and v1.4.0 tags publish a release with the same Windows artifact.
+      - if: startsWith(github.ref, 'refs/tags/')
         run: gh release create ${{ github.ref_name }} CloudRender-Windows.zip --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -143,6 +143,9 @@ fn run() -> Result<(), String> {
     let t0 = Instant::now();
     eprintln!("Building clouds...");
     let sc = Scene::build(&s, &mut Cache::default(), &p).ok_or("cancelled")?;
+    if let Some(e) = &*p.environment_error.lock().unwrap() {
+        eprintln!("The HDRI is not used: {e}");
+    }
     eprintln!(
         "Built in {:.1} s, memory {:.0} MB",
         t0.elapsed().as_secs_f32(),
@@ -214,6 +217,10 @@ fn make_video(s: &Settings, path: &Path) -> Result<(), String> {
         job.join()
     });
     r.map_err(|_| "the render failed")??;
+    let environment_error = st.now.lock().unwrap().environment_error.lock().unwrap().clone();
+    if let Some(e) = environment_error {
+        eprintln!("The HDRI is not used: {e}");
+    }
     let (n, first) = (s.frames(), st.first.load(Ordering::Relaxed));
     let el = t.elapsed().as_secs_f32();
     eprintln!("Video: {} frames in {el:.1} s, {:.2} s per frame", n - first, el / (n - first).max(1) as f32);

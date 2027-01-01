@@ -282,9 +282,21 @@ pub fn save(h: &Hdr, p: &Post, transparent: bool, path: &Path) -> Result<(), Str
         }
         "png" | "tif" | "tiff" | "jpg" | "jpeg" => {
             if ext.starts_with('j') {
+                // JPEG has no alpha channel. Unpremultiply first, then flatten onto
+                // white instead of saving the black background used during accumulation.
+                let c = if transparent { develop(&straight(h), p) } else { develop(h, p) };
                 // Dithering against 8-bit banding in the sky.
                 let mut rng = Rng::new(9, 9);
-                let d = develop(h, p).iter().flat_map(|c| c.to_array()).map(|v| (v * 255.0 + rng.f()).min(255.0) as u8).collect();
+                let d = c
+                    .iter()
+                    .zip(&h.alpha)
+                    .flat_map(|(c, a)| {
+                        let a = if transparent { (*a).clamp(0.0, 1.0) } else { 1.0 };
+                        let c = if transparent { *c * a + Vec3::ONE * (1.0 - a) } else { *c };
+                        c.to_array()
+                    })
+                    .map(|v| (v * 255.0 + rng.f()).min(255.0) as u8)
+                    .collect();
                 let i: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(w, hh, d).unwrap();
                 let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
                 let e = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 96);
@@ -456,6 +468,17 @@ mod tests {
             assert!((a[0] - b[0]).abs() < 1e-3, "{x}: {a:?} vs {b:?}");
             assert!((a[3] - x as f32 / 9.0).abs() < 1e-3);
         }
+        std::fs::remove_file(f).unwrap();
+    }
+
+    #[test]
+    fn jpeg_flattens_transparency_onto_white() {
+        let mut h = image(16, 16, |_, _| Vec3::ZERO);
+        h.alpha = vec![0.0; 16 * 16];
+        let f = temp("alpha.jpg");
+        save(&h, &plain(), true, &f).unwrap();
+        let i = image::open(&f).unwrap().to_rgb8();
+        assert!(i.pixels().all(|p| p.0.iter().all(|v| *v >= 250)), "transparent JPEG must not be black");
         std::fs::remove_file(f).unwrap();
     }
 

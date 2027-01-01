@@ -2,6 +2,7 @@
 use crate::atmosphere::{Atmosphere, DirectionalLight};
 use crate::astronomy::SkyState;
 use crate::earth::EarthFrame;
+use crate::environment::EnvironmentMap;
 use crate::gpu::{self, Session};
 use crate::noise::{lerp, smoothstep, Field};
 use crate::phase::around;
@@ -25,6 +26,8 @@ pub struct Scene {
     pub earth: EarthFrame,
     pub vols: Vec<Arc<Volume>>,
     pub atm: Arc<Atmosphere>,
+    /// Linear equirectangular environment, if one was loaded successfully.
+    pub environment: Option<Arc<EnvironmentMap>>,
     /// How far the wind has carried the clouds, m.
     pub drift: Vec3,
     pub(crate) basis: Mat3,
@@ -38,6 +41,7 @@ pub struct Scene {
 pub struct Cache {
     layers: Vec<(CloudLayer, f32, EarthFrame, Arc<Volume>)>,
     air: Option<(crate::settings::Atmosphere, SunCfg, SkyCfg, f32, Arc<Atmosphere>)>,
+    environment: Option<(Environment, Arc<EnvironmentMap>)>,
     /// A less accurate sky, for realtime.
     pub quick: bool,
 }
@@ -65,6 +69,8 @@ pub struct Progress {
     pub gpu_compiled: Mutex<f32>,
     /// Why the GPU does not take part.
     pub gpu_error: Mutex<Option<String>>,
+    /// An HDRI could not be read; rendering continues with the procedural sky.
+    pub environment_error: Mutex<Option<String>>,
 }
 
 #[repr(C)]
@@ -156,6 +162,36 @@ impl Scene {
             SkyState::default()
         };
         let s = &resolved;
+        *p.environment_error.lock().unwrap() = None;
+        let environment = if s.environment.enabled && !s.environment.path.is_empty() {
+            if let Some((cfg, map)) = &cache.environment {
+                if cfg == &s.environment {
+                    Some(map.clone())
+                } else {
+                    cache.environment = None;
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                match EnvironmentMap::load(std::path::Path::new(&s.environment.path)) {
+                    Ok(map) => {
+                        let map = Arc::new(map);
+                        cache.environment = Some((s.environment.clone(), map.clone()));
+                        Some(map)
+                    }
+                    Err(e) => {
+                        *p.environment_error.lock().unwrap() = Some(e);
+                        cache.environment = None;
+                        None
+                    }
+                }
+            })
+        } else {
+            cache.environment = None;
+            None
+        };
         if s.quality.device != Device::Cpu {
             // The driver compiles the shader while the clouds are built.
             gpu::get(&s.quality.gpu);
@@ -211,6 +247,7 @@ impl Scene {
             sky,
             earth: earth.clone(),
             atm,
+            environment,
             drift: Vec3::ZERO,
             basis,
             pos: Vec3::new(c.x, c.alt.max(1.0) + earth.surface_y(c.x as f64, c.z as f64) as f32, c.z),
@@ -276,9 +313,34 @@ impl Scene {
         light.irradiance * self.atm.light_t(h, mu, light.angular_radius)
     }
 
+    /// HDRI radiance in the world frame, including its linear exposure.
+    pub(crate) fn hdri_sample(&self, d: Vec3) -> Vec3 {
+        self.environment.as_ref().map_or(Vec3::ZERO, |map| {
+            map.sample(d, self.s.environment.rotation.to_radians()) * self.s.environment.strength
+        })
+    }
+
+    pub(crate) fn hdri_background(&self) -> bool {
+        self.environment.is_some() && self.s.environment.enabled && self.s.environment.background
+    }
+
+    pub(crate) fn hdri_lighting(&self) -> bool {
+        self.environment.is_some() && self.s.environment.enabled && self.s.environment.lighting
+    }
+
+    /// Environment used by secondary rays and by the realtime light grid.
+    /// HDRI lighting replaces the procedural sky contribution when enabled.
+    pub(crate) fn environment_mean(&self, d: Vec3) -> Vec3 {
+        if self.hdri_lighting() { self.hdri_sample(d) } else { self.atm.env(d) }
+    }
+
     /// Environment lookup in the local frame at the current point.
     pub(crate) fn env_at(&self, p: Vec3, d: Vec3) -> Vec3 {
-        self.atm.env(self.atmosphere_direction(p, d))
+        if self.hdri_lighting() {
+            self.hdri_sample(d)
+        } else {
+            self.atm.env(self.atmosphere_direction(p, d))
+        }
     }
 
     /// Sample the finite lunar disk for a direct-lighting shadow ray.
@@ -388,6 +450,33 @@ impl Scene {
             }
         };
         Some(self.basis * d)
+    }
+
+    /// A pinhole ray with a stochastic thin-lens offset. The focal point is
+    /// shared by all lens samples, which produces depth-dependent bokeh rather
+    /// than a post-process blur with no depth information.
+    pub(crate) fn camera_ray_lens(&self, x: f32, y: f32, rng: &mut Rng) -> Option<(Vec3, Vec3)> {
+        let d = self.camera_ray(x, y)?;
+        let c = &self.s.camera;
+        if !c.dof || c.projection != Projection::Perspective || c.aperture <= 0.0 {
+            return Some((self.pos, d));
+        }
+        let radius = c.focus_distance * c.aperture * 0.01;
+        let phi = TAU * rng.f();
+        let u = rng.f().sqrt();
+        let blades = c.bokeh_blades;
+        let boundary = if blades >= 3 {
+            let segment = TAU / blades as f32;
+            let local = (phi % segment) - segment * 0.5;
+            (PI / blades as f32).cos() / local.cos().max(0.2)
+        } else {
+            1.0
+        };
+        let offset = (self.basis.x_axis * phi.cos() + self.basis.y_axis * phi.sin()) * (radius * u * boundary);
+        let origin = self.pos + offset;
+        let delta = self.pos + d * c.focus_distance - origin;
+        let direction = if delta.length_squared() > 1e-12 { delta.normalize() } else { d };
+        Some((origin, direction))
     }
 
     /// Nearest collision among all layers (independent samples; taking the minimum is exact).
@@ -523,8 +612,7 @@ impl Scene {
     /// One path: (radiance, alpha).
     pub fn trace(&self, x: f32, y: f32, rng: &mut Rng) -> (Vec3, f32) {
         let q = &self.s.quality;
-        let Some(mut d) = self.camera_ray(x, y) else { return (Vec3::ZERO, 0.0) };
-        let mut o = self.pos;
+        let Some((mut o, mut d)) = self.camera_ray_lens(x, y, rng) else { return (Vec3::ZERO, 0.0) };
         let alt_km = self.height_km(o);
         let g = self.earth.ground_hit(o, d).map(|t| t as f64 * 1e-3);
         let atmosphere_d = self.atmosphere_direction(o, d);
@@ -593,7 +681,13 @@ impl Scene {
                 c
             }
             _ => {
-                l += beta * self.celestial(d);
+                if self.hdri_background() {
+                    // The HDRI is behind the atmosphere: retain the
+                    // in-scattered radiance and transmittance already in `l`.
+                    l += beta * self.hdri_sample(d);
+                } else {
+                    l += beta * self.celestial(d);
+                }
                 return (l, 1.0);
             }
         };
@@ -983,6 +1077,36 @@ mod tests {
         assert_eq!(film.runs.load(Ordering::Relaxed), 2);
     }
 
+    #[test]
+    fn gpu_hdri_and_dof_smoke() {
+        std::env::set_var("CLOUD_RENDER_SOFTWARE_GPU", "1");
+        if gpu::names().is_empty() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cloud_render_hdri_gpu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("environment.exr");
+        let hdr = Hdr {
+            w: 2,
+            h: 1,
+            rgb: vec![Vec3::new(1.0, 0.2, 0.1), Vec3::new(0.1, 0.4, 2.0)],
+            alpha: vec![1.0; 2],
+            var: vec![0.0; 2],
+        };
+        crate::post::save(&hdr, &Post::default(), false, &path).unwrap();
+        let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Gpu);
+        (s.quality.width, s.quality.height, s.quality.spp, s.quality.max_bounces) = (16, 8, 2, 2);
+        s.camera.dof = true;
+        s.camera.aperture = 0.5;
+        s.environment.enabled = true;
+        s.environment.path = path.to_string_lossy().into_owned();
+        let (film, p) = frame(&s, 2);
+        assert_eq!(*p.environment_error.lock().unwrap(), None);
+        assert_eq!(*p.gpu_error.lock().unwrap(), None);
+        assert!(film.snapshot().rgb.iter().all(|c| c.is_finite() && c.min_element() >= 0.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The shader and the CPU code must converge to the same picture. Needs Vulkan; a software driver will do.
     #[test]
     fn gpu_matches_cpu() {
@@ -1214,6 +1338,70 @@ mod tests {
         near(ray(Projection::Panorama, 150.0, 50.0), Vec3::X);
         near(ray(Projection::Panorama, 100.0, 0.0), Vec3::Y);
         near(ray(Projection::Panorama, 0.0, 50.0), -Vec3::Z);
+    }
+
+    #[test]
+    fn depth_of_field_samples_a_lens_and_keeps_the_focal_point() {
+        let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+        s.camera.dof = true;
+        s.camera.aperture = 0.5;
+        s.camera.focus_distance = 1000.0;
+        let sc = Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap();
+        let pinhole = sc.camera_ray(100.0, 50.0).unwrap();
+        let mut rng = Rng::new(4, 9);
+        let (origin, direction) = sc.camera_ray_lens(100.0, 50.0, &mut rng).unwrap();
+        assert!(origin.distance(sc.pos) > 0.0);
+        let target = sc.pos + pinhole * s.camera.focus_distance;
+        let expected = (target - origin).normalize();
+        assert!(direction.distance(expected) < 1e-5);
+        s.camera.dof = false;
+        let sc = Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap();
+        let (origin, direction) = sc.camera_ray_lens(100.0, 50.0, &mut rng).unwrap();
+        assert_eq!(origin, sc.pos);
+        assert_eq!(direction, sc.camera_ray(100.0, 50.0).unwrap());
+    }
+
+    #[test]
+    fn hdri_controls_background_and_secondary_lighting() {
+        let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+        s.environment.enabled = true;
+        s.environment.strength = 2.0;
+        let mut sc = Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap();
+        sc.environment = Some(Arc::new(EnvironmentMap::synthetic()));
+        assert!(sc.hdri_background() && sc.hdri_lighting());
+        let sample = sc.hdri_sample(Vec3::Z);
+        assert!(sample.is_finite() && sample.max_element() > 0.0);
+        assert_eq!(sc.env_at(sc.pos, Vec3::Z), sample);
+        sc.s.environment.lighting = false;
+        assert!(!sc.hdri_lighting());
+        sc.s.environment.background = false;
+        assert!(!sc.hdri_background());
+    }
+
+    #[test]
+    fn hdri_background_preserves_atmospheric_scattering() {
+        let mut settings = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+        settings.camera.pitch = 90.0;
+        settings.sun.show_disk = false;
+        settings.sky.show_moon = false;
+        settings.sky.show_stars = false;
+        settings.environment.enabled = true;
+        settings.environment.background = true;
+        settings.environment.lighting = false;
+        let mut with_map = Scene::build(&settings, &mut Cache::default(), &Progress::default()).unwrap();
+        with_map.environment = Some(Arc::new(EnvironmentMap::constant(Vec3::ZERO)));
+        let mut without_map = Scene::build(&settings, &mut Cache::default(), &Progress::default()).unwrap();
+        without_map.environment = None;
+        let trace = |scene: &Scene| {
+            let mut rng = Rng::new(11, 12);
+            scene.trace(20.0, 12.0, &mut rng).0
+        };
+        let zero = trace(&with_map);
+        let plain = trace(&without_map);
+        assert!((zero - plain).length() < 1e-4, "zero HDRI changed the atmosphere: {zero} != {plain}");
+        with_map.environment = Some(Arc::new(EnvironmentMap::constant(Vec3::splat(2.0))));
+        let lit = trace(&with_map);
+        assert!(lit.is_finite() && (lit - zero).length() > 1e-4);
     }
 
     #[test]

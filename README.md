@@ -20,13 +20,20 @@ On Windows you need 64-bit Windows 10/11 and OpenGL (for the window). No install
 The program is not signed, so SmartScreen may show a warning.
 
 Finished and stopped frames are saved automatically to `renders` next to the program (16-bit PNG + EXR),
-together with their settings (JSON): open that file to repeat or refine the frame.
+together with their settings (JSON): open that file to repeat or refine the frame. This includes a partial
+frame stopped before its first complete pass.
+
+Use **Load project…**, **Save project**, and **Save project as…** for explicit JSON project files.
+**Undo** / **Redo** (Ctrl+Z / Ctrl+Shift+Z) restore edited settings. **Batch render queue** renders
+several saved project snapshots sequentially and writes each result to its chosen image file.
+JPEG has no alpha channel; when transparency is enabled, it is flattened onto white.
 
 ## Realtime
 
 Turn on "Realtime" and fly: W A S D, Q and E (down and up), Shift for speed, drag the picture to look around.
 The resolution follows the speed of the computer: small while moving, full and smooth after a few seconds of rest.
-Every setting can be changed on the way; only changes of the cloud shape take time, because the clouds are rebuilt.
+Every setting can be changed on the way; changes of the cloud shape take time, because the clouds are rebuilt.
+HDRI lighting and depth of field use the same CPU/GPU realtime path as the rest of the scene.
 
 This view uses ray marching instead of path tracing. The light scattered many times is approximated by a formula
 fitted to the path tracer, so it is close but not equal: thick layers seen from above, storms and fog come out
@@ -48,7 +55,27 @@ On the command line:
     CloudRenderCli --preset cumulus --size 1280x720 --orbit 60 --seconds 10 --video orbit.mp4
     CloudRenderCli --preset storm --size 1280x720 --wind 150 --sun-move -5 --method exact --spp 128 --denoise 1 --video storm.mp4
 
-The clouds move as a whole; their shape does not change with time.
+The clouds can also evolve while they move. Set **Shape evolution / s** to a nonzero value to advance their
+procedural shape phase during video and realtime playback. Each phase is voxelized on the CPU and the new
+volumes are uploaded to the GPU/realtime renderer; complex scenes therefore need a lower voxel multiplier
+or a slower playback rate.
+
+## HDRI, depth of field and cloud evolution
+
+- **HDRI environment** loads an equirectangular Radiance HDR or OpenEXR image. **Visible background** replaces
+  the procedural sky seen by primary rays; **Environment lighting** independently replaces the sky contribution
+  used by secondary rays and the realtime light grid. HDR/EXR data is linear; LDR images are converted from sRGB.
+  The project JSON stores the image path, rotation and linear strength. Very large panoramas are downsampled to
+  at most 1024×512 for predictable memory use.
+- **Depth of field** is available with perspective projection. Choose the focus distance, aperture/bokeh strength
+  and optionally 3–16 aperture blades. Lens samples are traced by the CPU path tracer, GPU path tracer and
+  realtime renderer, producing depth-dependent bokeh rather than a flat post-process blur. Other projections
+  retain their pinhole rays.
+- **Shape evolution / s** advances both the procedural texture and the convective primitive envelopes. It works
+  in exact video, fast video and realtime playback. A zero value keeps the original still-cloud behavior.
+
+For example, the equivalent command-line settings can be supplied with `--set`, including
+`environment.path`, `environment.enabled`, `camera.dof`, `camera.aperture` and `animation.evolution`.
 
 ## Astronomical sky
 
@@ -105,7 +132,9 @@ and add a line to `LANGS` in `src/i18n.rs`. `cargo test i18n` checks that all tr
 - Earth geometry: **Astronomy → Earth model** selects WGS-84 ellipsoidal heights or EGM2008 orthometric heights. WGS-84 uses a full local quadratic (including mixed terms) for surface height, normals and intersections. The full 5 arc-minute GeographicLib grid in `assets/geoid/egm2008-5.u16` (16-bit samples, `N = -108 + 0.003 * sample`) is fitted to a local quadratic geoid height field shared by CPU and GPU; see `assets/geoid/README.txt` for provenance and height relationships. Non-repeating cloud volumes follow this surface; periodic layers retain their original tangent-periodic frame so tiling does not repeat a height patch.
 - Realtime: ray marching through the same voxels, with optical depths to the Sun, up and down in a coarse grid.
   `src/live.wgsl` is a port of `src/live.rs`, and a test compares them in every scene.
-- Cloud shapes are procedural (not a fluid simulation) and stored in a sparse voxel grid.
+- Cloud shapes are procedural (not a fluid simulation) and stored in a sparse voxel grid. A layer's
+  `evolution_phase` warps the density field and expands or contracts its primitive envelopes; video and
+  realtime animation advance that phase, while exact still renders remain deterministic.
 
 Two approximations are on by default and can be switched off by setting them to 0:
 "Diffuse mode from order" and "Firefly clamp". Color is computed in three RGB channels,
@@ -135,8 +164,8 @@ Cross-compiling for Windows from Linux (output in `target/x86_64-pc-windows-gnu/
     rustup target add x86_64-pc-windows-gnu
     cargo zigbuild --release --target x86_64-pc-windows-gnu
 
-Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `v1.4.0` publishes a release
-with the Windows build.
+Every push to `main` is built and tested by GitHub Actions. Pushing a tag such as `1.4.0` or `v1.4.0`
+publishes a release with the Windows build.
 
 ## Fonts
 
