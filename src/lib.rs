@@ -15,6 +15,7 @@ pub mod project;
 pub mod render;
 pub mod rng;
 pub mod settings;
+pub mod terrain;
 pub mod shapes;
 pub mod video;
 pub mod volume;

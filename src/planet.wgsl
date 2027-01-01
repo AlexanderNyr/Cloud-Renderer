@@ -14,10 +14,13 @@ struct Params {
     ground: vec4<f32>,
     water: vec4<f32>,
     moon: vec4<f32>,
+    terrain: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+// Real terrain grid: elevation words followed by hydro words.
+@group(0) @binding(2) var<storage, read> tgrid: array<u32>;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -36,6 +39,44 @@ fn hash3(p: vec3<f32>) -> f32 {
 }
 fn hash2(p: vec2<f32>) -> f32 {
     return hash3_u(bitcast<u32>(i32(p.x)), bitcast<u32>(i32(p.y)), 19u);
+}
+
+// Real terrain grid (SRTM15 3600x1800 + hydro flags), same packing as
+// terrain.rs: elevation i16 two per word, then hydro 2 bits per cell.
+const ELEV_WORDS = 3240000u;
+fn terrain_i16(idx: u32) -> f32 {
+    let w = tgrid[idx / 2u];
+    var v = i32((w >> (16u * (idx % 2u))) & 0xFFFFu);
+    if v >= 32768 { v -= 65536; }
+    return f32(v);
+}
+fn terrain_elevation_at(lat: f32, lon: f32) -> f32 {
+    let lonw = fract((lon + 180.0) / 360.0) * 360.0 - 180.0;
+    let colf = (lonw + 180.0) * 10.0 - 0.5;
+    let rowf = clamp((90.0 - clamp(lat, -89.95, 89.95)) * 10.0 - 0.5, 0.0, 1798.0);
+    let c0 = i32(floor(colf));
+    let r0 = i32(floor(rowf));
+    let fc = colf - f32(c0);
+    let fr = rowf - f32(r0);
+    var c0w = c0 % 3600;
+    if c0w < 0 { c0w += 3600; }
+    let c1w = (c0w + 1) % 3600;
+    let r1 = min(r0 + 1, 1799);
+    let i00 = u32(r0) * 3600u + u32(c0w);
+    let i01 = u32(r0) * 3600u + u32(c1w);
+    let i10 = u32(r1) * 3600u + u32(c0w);
+    let i11 = u32(r1) * 3600u + u32(c1w);
+    let top = mix(terrain_i16(i00), terrain_i16(i01), fc);
+    let bot = mix(terrain_i16(i10), terrain_i16(i11), fc);
+    return mix(top, bot, fr);
+}
+fn terrain_flags_at(lat: f32, lon: f32) -> u32 {
+    let lonw = fract((lon + 180.0) / 360.0) * 360.0 - 180.0;
+    let c = u32(floor((lonw + 180.0) * 10.0)) % 3600u;
+    let r = min(u32(floor((90.0 - clamp(lat, -90.0, 90.0)) * 10.0)), 1799u);
+    let idx = r * 3600u + c;
+    let w = tgrid[ELEV_WORDS + idx / 16u];
+    return (w >> ((idx % 16u) * 2u)) & 3u;
 }
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / max(b - a, 0.000001), 0.0, 1.0);
@@ -95,22 +136,67 @@ fn cloud_density(normal: vec3<f32>) -> f32 {
 
 fn surface_color(point: vec3<f32>) -> vec3<f32> {
     let n = normalize(point);
-    let broad = fbm(n * 3.4 + vec3<f32>(4.2, 1.3, 8.1));
     let detail = fbm(n * 17.0 + vec3<f32>(1.0, 7.0, 2.0));
-    let land = sstep(0.43, 0.54, broad + (detail - 0.5) * 0.16);
-    let ocean = vec3<f32>(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + p.water.xyz * 0.15;
-    let desert = sstep(0.52, 0.68, fbm(n * 5.0 + vec3<f32>(8.0, 2.0, 1.0)));
-    var terrain = mix(vec3<f32>(0.12, 0.22, 0.055) * (0.5 + detail), vec3<f32>(0.42, 0.30, 0.14), desert * 0.65);
-    terrain = mix(terrain, max(p.ground.xyz, vec3<f32>(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
-    let ice = sstep(0.91, 0.985, abs(n.z) + (detail - 0.5) * 0.08);
-    var albedo = mix(ocean, terrain, land);
-    albedo = mix(albedo, vec3<f32>(0.62, 0.72, 0.80), ice);
+    var albedo = vec3<f32>(0.0);
+    var land_factor = 0.0;
+    if (p.terrain.x > 0.5) {
+        // Real SRTM15 terrain (mirrors planet.rs surface_color).
+        let lat = asin(clamp(n.z, -1.0, 1.0)) * 57.29578;
+        let lon = atan2(n.y, n.x) * 57.29578;
+        let elev = terrain_elevation_at(lat, lon);
+        let flags = terrain_flags_at(lat, lon);
+        let water = elev < 0.0 || (flags & 1u) != 0u;
+        let river = !water && (flags & 2u) != 0u;
+        let d = 0.5;
+        let e_e = terrain_elevation_at(lat, lon + d) - terrain_elevation_at(lat, lon - d);
+        let e_n = terrain_elevation_at(lat + d, lon) - terrain_elevation_at(lat - d, lon);
+        let sl = sin(lat * 0.01745329);
+        let cl = cos(lat * 0.01745329);
+        let so = sin(lon * 0.01745329);
+        let co = cos(lon * 0.01745329);
+        let east = vec3<f32>(-so, co, 0.0);
+        let north = vec3<f32>(-sl * co, -sl * so, cl);
+        let sun_e = dot(p.sun.xyz, east);
+        let sun_n = dot(p.sun.xyz, north);
+        let shade = clamp(1.0 - (e_e * sun_e + e_n * sun_n) * 0.00015, 0.55, 1.35);
+        let slope = sqrt(e_e * e_e + e_n * e_n) / 111000.0;
+        let ocean = vec3<f32>(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + p.water.xyz * 0.15;
+        let snowline = max(2800.0 - 25.0 * abs(lat), 600.0);
+        let snow = sstep(snowline, snowline + 400.0, elev);
+        let rock = sstep(0.008, 0.025, slope);
+        let sand = sstep(20.0, 2.0, elev);
+        let desert = sstep(0.52, 0.68, fbm(n * 5.0 + vec3<f32>(8.0, 2.0, 1.0)));
+        var land_col = vec3<f32>(0.12, 0.22, 0.055) * (0.5 + detail);
+        land_col = mix(land_col, vec3<f32>(0.42, 0.30, 0.14), desert * 0.65);
+        land_col = mix(land_col, vec3<f32>(0.55, 0.48, 0.32), sand);
+        land_col = mix(land_col, vec3<f32>(0.32, 0.30, 0.28), rock);
+        land_col = mix(land_col, max(p.ground.xyz, vec3<f32>(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
+        land_col = mix(land_col, vec3<f32>(0.62, 0.72, 0.80), snow);
+        albedo = select(land_col, ocean, water);
+        if (river) {
+            albedo = mix(albedo, vec3<f32>(0.02, 0.12, 0.35), 0.65);
+        }
+        albedo *= shade;
+        land_factor = select(1.0, 0.0, water);
+    } else {
+        // Procedural fallback (terrain disabled): invented continents.
+        let broad = fbm(n * 3.4 + vec3<f32>(4.2, 1.3, 8.1));
+        let land = sstep(0.43, 0.54, broad + (detail - 0.5) * 0.16);
+        let ocean = vec3<f32>(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + p.water.xyz * 0.15;
+        let desert = sstep(0.52, 0.68, fbm(n * 5.0 + vec3<f32>(8.0, 2.0, 1.0)));
+        var terrain = mix(vec3<f32>(0.12, 0.22, 0.055) * (0.5 + detail), vec3<f32>(0.42, 0.30, 0.14), desert * 0.65);
+        terrain = mix(terrain, max(p.ground.xyz, vec3<f32>(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
+        let ice = sstep(0.91, 0.985, abs(n.z) + (detail - 0.5) * 0.08);
+        albedo = mix(ocean, terrain, land);
+        albedo = mix(albedo, vec3<f32>(0.62, 0.72, 0.80), ice);
+        land_factor = land;
+    }
     let ndl = dot(n, p.sun.xyz);
     let day = sstep(-0.16, 0.22, ndl);
     let direct = p.sun_color.xyz * max(ndl, 0.0) * 2.2;
     let ambient = vec3<f32>(0.012, 0.022, 0.045);
     var color = albedo * (direct * day + ambient);
-    let lights = land * (1.0 - day) * sstep(0.62, 0.82, detail) * 0.12;
+    let lights = land_factor * (1.0 - day) * sstep(0.62, 0.82, detail) * 0.12;
     color = color + vec3<f32>(1.0, 0.55, 0.18) * lights;
     if ((p.flags.x & 1u) != 0u) {
         let cloud = cloud_density(n);

@@ -247,10 +247,13 @@ pub struct Ground {
     pub wind: f32,
     pub waves: f32,
     pub water_color: [f32; 3],
+    /// Real SRTM15 terrain: mountains, seas, lakes and rivers at their
+    /// real locations (0.1 degree grid). Off = smooth reference surface.
+    pub terrain: bool,
 }
 impl Default for Ground {
     fn default() -> Self {
-        Ground { kind: GroundKind::Land, variation: 0.6, wind: 5.0, waves: 1.0, water_color: [0.006, 0.026, 0.042] }
+        Ground { kind: GroundKind::Land, variation: 0.6, wind: 5.0, waves: 1.0, water_color: [0.006, 0.026, 0.042], terrain: true }
     }
 }
 

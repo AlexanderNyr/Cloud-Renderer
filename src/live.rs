@@ -603,10 +603,14 @@ impl Live {
 
     fn ground(&self, sc: &Scene, v: &View, origin: Vec3, d: Vec3, dist: f32) -> Vec3 {
         let mut p = origin + d * dist;
-        p.y = sc.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
+        p.y = sc.earth.terrain_surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
         let dep = self.depths(p - sc.drift_vector());
         let sun = self.sun;
-        let normal = sc.earth.normal(p);
+        let normal = if sc.earth.terrain {
+            sc.earth.normal_terrain(p)
+        } else {
+            sc.earth.normal(p)
+        };
         let sun_cos = sc.earth.zenith_cos(p, sun);
         let e = if sun_cos > 0.0 { sc.sun_at(p) } else { Vec3::ZERO };
         let lit = (-dep.x).exp();
@@ -621,7 +625,15 @@ impl Live {
         day += moon_e * (moon_cos.max(0.0) / PI * (moon_lit + 0.25 * (1.0 - moon_lit) / (1.0 + 0.05 * moon_t)));
         let sky = v.up / (1.0 + 0.02 * dep.y);
         let g = &sc.s.ground;
-        if g.kind == GroundKind::Land {
+        // With real terrain, seas, lakes and rivers are water where they
+        // actually are, even in Land mode (same rule as render.rs).
+        let water = g.kind == GroundKind::Ocean
+            || (sc.earth.terrain
+                && {
+                    let (lat, lon) = sc.earth.lat_lon(p.x as f64, p.z as f64);
+                    crate::terrain::is_water(lat, lon) || crate::terrain::is_river(lat, lon)
+                });
+        if !water {
             return sc.ground_albedo(p, dist) * (day + sky);
         }
         let mut s2 = (0.003 + 0.00512 * g.wind) * 0.5;
@@ -948,6 +960,10 @@ mod tests {
     #[test]
     fn drift_moves_the_clouds() {
         let mut s = small(Settings::default(), 32, 20);
+        // With real terrain the ground is anchored to the Earth, so
+        // drifting clouds and moving the camera are no longer equivalent.
+        // This test checks cloud drift only, on the smooth reference surface.
+        s.ground.terrain = false;
         let mut c = Cache::default();
         let mut sc = Scene::build(&s, &mut c, &Progress::default()).unwrap();
         sc.drift = Vec3::new(400.0, 0.0, 250.0);

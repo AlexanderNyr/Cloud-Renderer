@@ -293,10 +293,10 @@ fn mirror(p: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> vec4<f32> {
 fn schlick(c: f32) -> f32 { let q = 1.0 - c; return 0.02 + 0.98 * q * q * q * q * q; }
 fn live_ground(d: vec3<f32>, dist: f32) -> vec3<f32> {
     var p = camera_o + d * dist;
-    p.y = earth_surface_y(p) + 0.5;
+    p.y = earth_terrain_surface_y(p) + 0.5;
     let dep = depths(p);
     let sun = P.sun_dir;
-    let normal = earth_normal(p);
+    let normal = earth_ground_normal(p);
     let sun_cos = dot(sun, normal);
     var e = vec3(0.0);
     if sun_cos > 0.0 { e = sun_at_point(p); }
@@ -309,7 +309,11 @@ fn live_ground(d: vec3<f32>, dist: f32) -> vec3<f32> {
     let moon_lit = exp(-moon_t);
     day += moon_e * (max(moon_cos, 0.0) / PI * (moon_lit + 0.25 * (1.0 - moon_lit) / (1.0 + 0.05 * moon_t)));
     let sky = F.up / (1.0 + 0.02 * dep.y);
-    if P.ocean == 0u { return ground_albedo(p, dist) * (day + sky); }
+    var water = P.ocean != 0u;
+    if !water && P.terrain_a.w > 0.5 {
+        water = terrain_elevation(p) < 0.0 || (terrain_flags(p) & 3u) != 0u;
+    }
+    if !water { return ground_albedo(p, dist) * (day + sky); }
     let tx = earth_tangent_x(p);
     let tz = earth_tangent_z(p);
     var s2 = (0.003 + 0.00512 * P.wind) * 0.5;

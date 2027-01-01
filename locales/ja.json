@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "パノラマを垂直軸の周りに回転させます。",
   "Distance to the sharp plane.": "ピント面までの距離。",
   "Three to sixteen blades make a polygonal aperture.": "3枚から16枚のブレードで多角形の絞りを作ります。",
-  "Could not save: {}": "保存できませんでした: {}"
+  "Could not save: {}": "保存できませんでした: {}",
+  "Real Earth terrain (SRTM15)": "実際の地形 (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "SRTM15+V2.7 による実際の地形、海、湖、河川（0.1° グリッド）。オフ = 滑らかな楕円体/ジオイド基準面。"
 }

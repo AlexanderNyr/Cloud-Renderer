@@ -58,6 +58,9 @@ pub struct Gpu {
     error: Arc<Mutex<Option<String>>>,
     /// Voxels of the last scene: moving the camera does not upload them again.
     vox: Mutex<Option<(Vec<Arc<Volume>>, wgpu::Buffer)>>,
+    /// Real terrain grid (SRTM15 + hydrography) for the planet shader,
+    /// uploaded once per device.
+    terrain: Mutex<Option<wgpu::Buffer>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +215,7 @@ fn open(want: &str) -> Result<Gpu, String> {
         discrete: info.device_type == wgpu::DeviceType::DiscreteGpu,
         error,
         vox: Mutex::new(None),
+        terrain: Mutex::new(None),
     };
     g.check()?;
     g.keep_shaders();
@@ -297,6 +301,11 @@ struct Params {
     earth_b: [f32; 4],
     earth_c: [f32; 4],
     earth_d: [f32; 4],
+    /// x: frame latitude (deg), y: frame longitude (deg), z: cos(lat), w: terrain on (1.0).
+    terrain_a: [f32; 4],
+    /// x: heap offset of elevation words, y: heap offset of hydro words,
+    /// z: grid width (3600), w: grid height (1800).
+    terrain_b: [u32; 4],
 }
 /// Fixed-size celestial data shared by the path tracer and the realtime shader.
 /// All vectors are vec4 in WGSL so the Rust and GPU layouts stay identical.
@@ -396,6 +405,7 @@ impl Gpu {
             return Ok(vec![]);
         }
         let pipeline = self.planet_pipeline()?;
+        let terrain_buf = self.terrain_buffer()?;
         // About 16 MB of pixels per strip, and at most 16384 workgroups.
         let rows = ((1 << 20) / w).max(1).min(h);
         let mut result = Vec::with_capacity(w * h);
@@ -413,6 +423,7 @@ impl Gpu {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: terrain_buf.as_entire_binding() },
                 ],
             });
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -431,6 +442,23 @@ impl Gpu {
             result.extend(strip);
         }
         Ok(result)
+    }
+
+    /// Real terrain grid buffer for the planet shader, uploaded once.
+    fn terrain_buffer(&self) -> Result<wgpu::Buffer, String> {
+        let mut slot = self.terrain.lock().unwrap();
+        if let Some(b) = &*slot {
+            return Ok(b.clone());
+        }
+        let mut words = Vec::with_capacity(
+            crate::terrain::packed_elevation_words().len()
+                + crate::terrain::packed_hydro_words().len(),
+        );
+        words.extend_from_slice(crate::terrain::packed_elevation_words());
+        words.extend_from_slice(crate::terrain::packed_hydro_words());
+        let b = self.storage("terrain grid", bytemuck::cast_slice(&words))?;
+        *slot = Some(b.clone());
+        Ok(b)
     }
 
     /// Whether the realtime shader is compiled. The first call starts that in the background.
@@ -661,6 +689,12 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
     } else {
         (0, 0, 0, 0)
     };
+    // Real terrain grid (SRTM15 elevation + hydrography flags) appended
+    // to the heap so all shaders sample it through the same buffer.
+    let terrain_at = heap.len() as u32;
+    heap.extend_from_slice(crate::terrain::packed_elevation_words());
+    let hydro_at = heap.len() as u32;
+    heap.extend_from_slice(crate::terrain::packed_hydro_words());
     let g = &sc.s.ground;
     let mut earth = sc.earth.shader_coefficients();
     // earth_d.z is shared with the atmospheric LUTs; the other two lanes
@@ -721,6 +755,18 @@ pub(crate) fn scene_data(sc: &Scene) -> (Vec<u8>, Vec<u32>) {
         earth_b: earth[1],
         earth_c: earth[2],
         earth_d: earth[3],
+        terrain_a: [
+            sc.earth.latitude as f32,
+            sc.earth.longitude as f32,
+            sc.earth.latitude.to_radians().cos() as f32,
+            sc.earth.terrain as u32 as f32,
+        ],
+        terrain_b: [
+            terrain_at,
+            hydro_at,
+            crate::terrain::TERRAIN_W as u32,
+            crate::terrain::TERRAIN_H as u32,
+        ],
     };
     let mut bytes = bytemuck::bytes_of(&p).to_vec();
     // The array in the shader must hold at least one element.
@@ -1065,7 +1111,7 @@ mod tests {
         let planet = include_str!("planet.wgsl");
         let pm = naga::front::wgsl::parse_str(planet).unwrap_or_else(|e| panic!("{}", e.emit_to_string(planet)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&pm).unwrap();
-        assert_eq!(std::mem::size_of::<crate::planet::GpuParams>(), 14 * 16);
+        assert_eq!(std::mem::size_of::<crate::planet::GpuParams>(), 15 * 16);
         let get = |name: &str| {
             let t = m.types.iter().find(|t| t.1.name.as_deref() == Some(name)).unwrap().1;
             let naga::TypeInner::Struct { members, span } = &t.inner else { panic!("{name}") };
@@ -1090,7 +1136,7 @@ mod tests {
         same!(Params: cam_x, fov_k, cam_y, max_dist, cam_z, projection, pos, clamp_at, ray, mie_s, ozone, mie_e, sun_dir,
             sun_visibility, sun_e, sun_r, ground, ms_gain, water, wind, mie_h, mie_g, variation, waves, exact_orders,
             diffuse_order, max_bounces, steps, god_rays, transparent, show_disk, ocean, trans_at, ms_at, moon_ms_at, env_at, nvol,
-            lens, hdri_size, hdri_xform, earth_a, earth_b, earth_c, earth_d);
+            lens, hdri_size, hdri_xform, earth_a, earth_b, earth_c, earth_d, terrain_a, terrain_b);
         let sky = get("Sky");
         assert_eq!(sky.1, size_of::<SkyParams>());
         for (name, expected) in [

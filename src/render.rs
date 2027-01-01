@@ -188,7 +188,8 @@ impl Scene {
             // Planet mode is analytical and Earth-centred.  In particular, do
             // not bake the local voxel layers or load a local HDRI here.
             p.baking.store(false, Ordering::Relaxed);
-            let earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
+            let mut earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
+            earth.set_terrain(s.ground.terrain);
             let atm = match &cache.planet_air {
                 Some((a, b, k, air)) if a == &s.atmosphere && b == &s.sun && k == &s.sky => air.clone(),
                 // The analytical planet tracer never samples the local LUTs,
@@ -244,7 +245,8 @@ impl Scene {
             gpu::get(&s.quality.gpu);
         }
         p.baking.store(true, Ordering::Relaxed);
-        let earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
+        let mut earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
+        earth.set_terrain(s.ground.terrain);
         let mut vols = vec![];
         let mut keep = vec![];
         for l in s.layers.iter().filter(|l| l.enabled) {
@@ -297,7 +299,7 @@ impl Scene {
             environment,
             drift: Vec3::ZERO,
             basis,
-            pos: Vec3::new(c.x, c.alt.max(1.0) + earth.surface_y(c.x as f64, c.z as f64) as f32, c.z),
+            pos: Vec3::new(c.x, c.alt.max(1.0) + earth.terrain_surface_y(c.x as f64, c.z as f64) as f32, c.z),
             noise: Field { dom: (4.0e6, 4.0e6), seed: 99 },
             max_dist: s.quality.max_distance_km.max(1.0) * 1000.0,
             vols,
@@ -554,7 +556,24 @@ impl Scene {
 
     pub(crate) fn ground_albedo(&self, p: Vec3, dist: f32) -> Vec3 {
         let g = &self.s.ground;
-        let base = Vec3::from(self.s.atmosphere.ground_albedo);
+        let mut base = Vec3::from(self.s.atmosphere.ground_albedo);
+        if self.earth.terrain {
+            // Real terrain colours: snow above the snowline, rock on
+            // steep slopes, sand near sea level, green lowland below.
+            // (Identical formula in gpu.wgsl ground_albedo.)
+            let (lat, lon) = self.earth.lat_lon(p.x as f64, p.z as f64);
+            let elev = crate::terrain::elevation_m(lat, lon) as f32;
+            let (gx, gz) = self.earth.surface_gradient_terrain(p.x as f64, p.z as f64);
+            let slope = (gx * gx + gz * gz).sqrt() as f32;
+            let snowline = (2800.0 - 25.0 * lat.abs() as f32).max(600.0);
+            let snow = smoothstep(snowline, snowline + 400.0, elev);
+            let rock = smoothstep(0.6, 1.2, slope);
+            let sand = smoothstep(20.0, 2.0, elev);
+            let mut terr = Vec3::new(0.16, 0.24, 0.08).lerp(Vec3::new(0.55, 0.48, 0.32), sand);
+            terr = terr.lerp(Vec3::new(0.32, 0.30, 0.28), rock);
+            terr = terr.lerp(Vec3::new(0.85, 0.88, 0.92), snow);
+            base = base.lerp(terr, 0.75);
+        }
         if g.variation <= 0.0 {
             return base;
         }
@@ -573,14 +592,18 @@ impl Scene {
 
     /// Ground lighting at a point; returns the direct contribution and the path continuation (direction, weight).
     fn shade_ground(&self, p: Vec3, d: Vec3, dist: f32, k: usize, rng: &mut Rng) -> (Vec3, Vec3, Vec3) {
-        let normal = self.earth.normal(p);
+        let normal = if self.earth.terrain {
+            self.earth.normal_terrain(p)
+        } else {
+            self.earth.normal(p)
+        };
         let sun = self.atm.sample_sun(rng);
-        let sun_cos = self.earth.zenith_cos(p, sun);
+        let sun_cos = sun.dot(normal);
         let e = if sun_cos > 0.0 { self.sun_at(p) } else { Vec3::ZERO };
         let lit = |rng: &mut Rng| if e.max_element() > 0.0 { self.shadow(p, sun, k, rng) } else { 0.0 };
         let moon = self.moon_light().map(|light| {
             let direction = self.sample_moon(rng);
-            let moon_cos = self.earth.zenith_cos(p, direction);
+            let moon_cos = direction.dot(normal);
             let irradiance = if moon_cos > 0.0 { self.light_at(p, &light) } else { Vec3::ZERO };
             let visibility = if irradiance.max_element() > 0.0 { self.shadow(p, direction, k, rng) } else { 0.0 };
             (direction, irradiance, visibility, moon_cos)
@@ -590,7 +613,15 @@ impl Scene {
         });
         let g = &self.s.ground;
         let cosine = |rng: &mut Rng| around(normal, rng.f().sqrt(), TAU * rng.f());
-        if g.kind == GroundKind::Land {
+        // With real terrain, seas, lakes and rivers are water where they
+        // actually are, even in Land mode. Ocean mode stays all water.
+        let water = g.kind == GroundKind::Ocean
+            || (self.earth.terrain
+                && {
+                    let (lat, lon) = self.earth.lat_lon(p.x as f64, p.z as f64);
+                    crate::terrain::is_water(lat, lon) || crate::terrain::is_river(lat, lon)
+                });
+        if !water {
             let a = self.ground_albedo(p, dist);
             return (a / PI * (e * sun_cos.max(0.0) * lit(rng) + moon_diffuse), cosine(rng), a);
         }
@@ -716,7 +747,7 @@ impl Scene {
                 let dist = (t * 1000.0) as f32;
                 // Put the ground point on the selected ellipsoid/geoid, not on a flat plane.
                 let mut p = o + d * dist;
-                p.y = self.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
+                p.y = self.earth.terrain_surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
                 let (dir, nd, w) = self.shade_ground(p, d, dist, 0, rng);
                 l += beta * dir;
                 beta *= w;
@@ -804,7 +835,7 @@ impl Scene {
                     // Nearby ground: reflected light including cloud shadows.
                     Some(t) if t < 25000.0 => {
                         let mut p = o + d * t;
-                        p.y = self.earth.surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
+                        p.y = self.earth.terrain_surface_y(p.x as f64, p.z as f64) as f32 + 0.5;
                         let (dir, nd, w) = self.shade_ground(p, d, t, 1, rng);
                         l += beta * dir;
                         beta *= w;

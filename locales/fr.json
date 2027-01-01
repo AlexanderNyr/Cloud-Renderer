@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "Rotation du panorama autour de l'axe vertical.",
   "Distance to the sharp plane.": "Distance au plan de netteté.",
   "Three to sixteen blades make a polygonal aperture.": "Trois à seize lamelles forment une ouverture polygonale.",
-  "Could not save: {}": "Impossible d'enregistrer : {}"
+  "Could not save: {}": "Impossible d'enregistrer : {}",
+  "Real Earth terrain (SRTM15)": "Terrain réel de la Terre (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "Topographie, océans, lacs et rivières réels de SRTM15+V2.7 (grille de 0,1°). Désactivé = surface de référence ellipsoïde/géoïde lisse."
 }

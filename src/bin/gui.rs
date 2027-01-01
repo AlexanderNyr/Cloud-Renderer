@@ -1002,6 +1002,8 @@ impl App {
         section(ui, "Ground", false, |ui| {
             let g = &mut s.ground;
             combo(ui, "Surface", &mut g.kind, GroundKind::ALL, GroundKind::label);
+            ui.checkbox(&mut g.terrain, tr("Real Earth terrain (SRTM15)"))
+                .on_hover_text(tr("Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface."));
             ui.horizontal(|ui| {
                 ui.color_edit_button_rgb(&mut s.atmosphere.ground_albedo);
                 ui.label(tr("Albedo")).on_hover_text(tr("Light reflected from the ground illuminates cloud bases."));

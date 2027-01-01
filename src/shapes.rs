@@ -220,12 +220,14 @@ impl Shape {
         let mut min_f = f32::INFINITY;
         let mut max_f = f32::NEG_INFINITY;
         // The surface is smooth and nearly quadratic.  A grid also covers
-        // geoid undulations whose extrema are not at the corners.
+        // geoid undulations and real terrain whose extrema are not at
+        // the corners. With terrain on, clouds follow the mountains
+        // instead of being buried under them.
         for iy in 0..=8 {
             for ix in 0..=8 {
                 let x = x0 + dx * ix as f32 / 8.0;
                 let z = z0 + dz * iy as f32 / 8.0;
-                let f = earth.surface_y(x as f64, z as f64) as f32;
+                let f = earth.terrain_surface_y(x as f64, z as f64) as f32;
                 min_f = min_f.min(f);
                 max_f = max_f.max(f);
             }
@@ -245,7 +247,7 @@ impl Shape {
     /// height-above-surface shape coordinates.
     pub(crate) fn to_shape(&self, p: Vec3) -> Vec3 {
         if let Some(e) = &self.earth {
-            p + Vec3::Y * (-e.surface_y(p.x as f64, p.z as f64)) as f32
+            p + Vec3::Y * (-e.terrain_surface_y(p.x as f64, p.z as f64)) as f32
         } else {
             p
         }
@@ -254,7 +256,7 @@ impl Shape {
     /// Convert an original shape point to the curved voxel grid.
     fn to_world(&self, p: Vec3) -> Vec3 {
         if let Some(e) = &self.earth {
-            p + Vec3::Y * e.surface_y(p.x as f64, p.z as f64) as f32
+            p + Vec3::Y * e.terrain_surface_y(p.x as f64, p.z as f64) as f32
         } else {
             p
         }

@@ -39,6 +39,8 @@ struct Params {
     hdri_size: vec4<u32>,
     hdri_xform: vec4<f32>,
     earth_a: vec4<f32>, earth_b: vec4<f32>, earth_c: vec4<f32>, earth_d: vec4<f32>,
+    terrain_a: vec4<f32>,
+    terrain_b: vec4<u32>,
     vols: array<Vol>,
 }
 struct Job {
@@ -607,7 +609,21 @@ fn far_fade(dist: f32, size: f32) -> f32 {
     return 1.0 / (1.0 + q * q);
 }
 fn ground_albedo(p: vec3<f32>, dist: f32) -> vec3<f32> {
-    if P.variation <= 0.0 { return P.ground; }
+    var base = P.ground;
+    if P.terrain_a.w > 0.5 {
+        let ll = terrain_latlon(p);
+        let elev = terrain_elevation_at(ll.x, ll.y);
+        let slope = length(terrain_gradient(p));
+        let snowline = max(2800.0 - 25.0 * abs(ll.x), 600.0);
+        let snow = smooth01(snowline, snowline + 400.0, elev);
+        let rock = smooth01(0.6, 1.2, slope);
+        let sand = smooth01(20.0, 2.0, elev);
+        var terr = mix(vec3(0.16, 0.24, 0.08), vec3(0.55, 0.48, 0.32), sand);
+        terr = mix(terr, vec3(0.32, 0.30, 0.28), rock);
+        terr = mix(terr, vec3(0.85, 0.88, 0.92), snow);
+        base = mix(base, terr, 0.75);
+    }
+    if P.variation <= 0.0 { return base; }
     let q = vec3(p.x, 0.0, p.z);
     let a = fbm(q, 2600.0, 3u, 1u);
     let b = fbm(q, 420.0, 3u, 2u) * far_fade(dist, 420.0);
@@ -615,7 +631,7 @@ fn ground_albedo(p: vec3<f32>, dist: f32) -> vec3<f32> {
     let woods = smooth01(0.05, 0.2, a * 0.7 + b * 0.8 + c * 0.25);
     let dry = smooth01(-0.3, 0.6, fbm(q, 900.0, 2u, 4u) + 0.3 * b);
     let tint = mix(vec3(0.85, 1.0, 0.8), vec3(1.55, 1.25, 0.95), dry);
-    return P.ground * mix(vec3(1.0), tint * mix(1.15, 0.42, woods) * (1.0 + 0.6 * c), P.variation);
+    return base * mix(vec3(1.0), tint * mix(1.15, 0.42, woods) * (1.0 + 0.6 * c), P.variation);
 }
 fn fresnel(c: f32) -> f32 {
     let g = sqrt(1.333 * 1.333 - 1.0 + c * c);
@@ -629,7 +645,7 @@ fn cosine_up(normal: vec3<f32>) -> vec3<f32> {
 }
 struct Bounce { direct: vec3<f32>, dir: vec3<f32>, w: vec3<f32> }
 fn shade_ground(p: vec3<f32>, d: vec3<f32>, dist: f32, k: u32) -> Bounce {
-    let normal = earth_normal(p);
+    let normal = earth_ground_normal(p);
     let sun = sample_sun();
     let sun_cos = dot(sun, normal);
     var e = vec3(0.0);
@@ -647,7 +663,13 @@ fn shade_ground(p: vec3<f32>, d: vec3<f32>, dist: f32, k: u32) -> Bounce {
         if max(moon_e.x, max(moon_e.y, moon_e.z)) > 0.0 { moon_vis = shadow(p, moon_dir, k); }
     }
     let moon_diffuse = moon_e * max(moon_cos, 0.0) * moon_vis;
-    if P.ocean == 0u {
+    // With real terrain, seas, lakes and rivers are water where they
+    // actually are, even in Land mode. Ocean mode stays all water.
+    var water = P.ocean != 0u;
+    if !water && P.terrain_a.w > 0.5 {
+        water = terrain_elevation(p) < 0.0 || (terrain_flags(p) & 3u) != 0u;
+    }
+    if !water {
         let a = ground_albedo(p, dist);
         return Bounce(a / PI * (e * max(sun_cos, 0.0) * vis + moon_diffuse), cosine_up(normal), a);
     }
@@ -710,14 +732,88 @@ fn earth_ellipsoid_y(x: f32, z: f32) -> f32 {
     if abs(c) > 1e-30 { return 2.0 * c / (-qb - disc); }
     return 0.0;
 }
+fn earth_geoid_poly(p: vec3<f32>) -> f32 {
+    return P.earth_b.y + P.earth_b.z * p.x + P.earth_b.w * p.z
+        + 0.5 * P.earth_c.x * p.x * p.x + P.earth_c.y * p.x * p.z
+        + 0.5 * P.earth_c.z * p.z * p.z;
+}
 fn earth_surface_y(p: vec3<f32>) -> f32 {
     var h = earth_ellipsoid_y(p.x, p.z);
     if P.earth_c.w > 0.5 {
-        h += P.earth_b.y + P.earth_b.z * p.x + P.earth_b.w * p.z
-            + 0.5 * P.earth_c.x * p.x * p.x + P.earth_c.y * p.x * p.z
-            + 0.5 * P.earth_c.z * p.z * p.z;
+        h += earth_geoid_poly(p);
     }
     return h;
+}
+
+// ---------------------------------------------------------------- real terrain (SRTM15)
+// Grid: 3600 x 1800 cells at 0.1 degree, pixel-registered, in `heap`.
+// terrain_a = (frame latitude, frame longitude, cos(lat), terrain on),
+// terrain_b = (elevation words offset, hydro words offset, 3600, 1800).
+const DEG_PER_M = 8.993216e-6;
+fn terrain_latlon(p: vec3<f32>) -> vec2<f32> {
+    let lat = P.terrain_a.x + p.z * DEG_PER_M;
+    let lon = P.terrain_a.y + p.x * DEG_PER_M / max(P.terrain_a.z, 0.02);
+    return vec2(lat, lon);
+}
+fn terrain_i16(idx: u32) -> f32 {
+    let w = heap[P.terrain_b.x + idx / 2u];
+    var v = i32((w >> (16u * (idx % 2u))) & 0xFFFFu);
+    if v >= 32768 { v -= 65536; }
+    return f32(v);
+}
+fn terrain_elevation_at(lat: f32, lon: f32) -> f32 {
+    let lonw = fract((lon + 180.0) / 360.0) * 360.0 - 180.0;
+    let colf = (lonw + 180.0) * 10.0 - 0.5;
+    let rowf = clamp((90.0 - clamp(lat, -89.95, 89.95)) * 10.0 - 0.5, 0.0, 1798.0);
+    let c0 = i32(floor(colf));
+    let r0 = i32(floor(rowf));
+    let fc = colf - f32(c0);
+    let fr = rowf - f32(r0);
+    var c0w = c0 % 3600;
+    if c0w < 0 { c0w += 3600; }
+    let c1w = (c0w + 1) % 3600;
+    let r1 = min(r0 + 1, 1799);
+    let i00 = u32(r0) * 3600u + u32(c0w);
+    let i01 = u32(r0) * 3600u + u32(c1w);
+    let i10 = u32(r1) * 3600u + u32(c0w);
+    let i11 = u32(r1) * 3600u + u32(c1w);
+    let top = mix(terrain_i16(i00), terrain_i16(i01), fc);
+    let bot = mix(terrain_i16(i10), terrain_i16(i11), fc);
+    return mix(top, bot, fr);
+}
+fn terrain_elevation(p: vec3<f32>) -> f32 {
+    let ll = terrain_latlon(p);
+    return terrain_elevation_at(ll.x, ll.y);
+}
+fn terrain_flags(p: vec3<f32>) -> u32 {
+    let ll = terrain_latlon(p);
+    let lonw = fract((ll.y + 180.0) / 360.0) * 360.0 - 180.0;
+    let c = u32(floor((lonw + 180.0) * 10.0)) % 3600u;
+    let r = min(u32(floor((90.0 - clamp(ll.x, -90.0, 90.0)) * 10.0)), 1799u);
+    let idx = r * 3600u + c;
+    let w = heap[P.terrain_b.y + idx / 16u];
+    return (w >> ((idx % 16u) * 2u)) & 3u;
+}
+fn earth_terrain_surface_y(p: vec3<f32>) -> f32 {
+    var h = earth_surface_y(p);
+    if P.terrain_a.w > 0.5 {
+        let extra = select(0.0, earth_geoid_poly(p), P.earth_c.w < 0.5);
+        h += extra + max(terrain_elevation(p), 0.0);
+    }
+    return h;
+}
+fn earth_terrain_height(p: vec3<f32>) -> f32 { return p.y - earth_terrain_surface_y(p); }
+fn terrain_gradient(p: vec3<f32>) -> vec2<f32> {
+    if P.terrain_a.w <= 0.5 { return earth_surface_gradient(p); }
+    let dx = vec3(1000.0, 0.0, 0.0);
+    let dz = vec3(0.0, 0.0, 1000.0);
+    let gx = (earth_terrain_surface_y(p + dx) - earth_terrain_surface_y(p - dx)) / 2000.0;
+    let gz = (earth_terrain_surface_y(p + dz) - earth_terrain_surface_y(p - dz)) / 2000.0;
+    return vec2(gx, gz);
+}
+fn earth_ground_normal(p: vec3<f32>) -> vec3<f32> {
+    let g = terrain_gradient(p);
+    return normalize(vec3(-g.x, 1.0, -g.y));
 }
 fn earth_surface_gradient(p: vec3<f32>) -> vec2<f32> {
     let x = p.x;
@@ -779,6 +875,22 @@ fn earth_refine_geoid(o: vec3<f32>, d: vec3<f32>, t0: f32) -> f32 {
     let h = earth_height(o + d * t);
     return select(-1.0, t, abs(h) < 2.0 && t > 0.0);
 }
+fn earth_refine_terrain(o: vec3<f32>, d: vec3<f32>, t0: f32) -> f32 {
+    var t = t0;
+    for (var i = 0; i < 40; i++) {
+        let p = o + d * t;
+        let h = earth_terrain_height(p);
+        if abs(h) < 0.05 { return select(-1.0, t, t > 0.0); }
+        let g = terrain_gradient(p);
+        let dh = d.y - g.x * d.x - g.y * d.z;
+        if abs(dh) < 1e-12 { break; }
+        let next = clamp(t - h / dh, 0.0, 2000000.0);
+        if abs(next - t) < 0.005 { t = next; break; }
+        t = next;
+    }
+    let h = earth_terrain_height(o + d * t);
+    return select(-1.0, t, abs(h) < 2.0 && t > 0.0);
+}
 fn ground_hit(o: vec3<f32>, d: vec3<f32>) -> f32 {
     let h0 = earth_height(o);
     if h0 <= 0.0 { return 0.0; }
@@ -817,6 +929,53 @@ fn ground_hit(o: vec3<f32>, d: vec3<f32>) -> f32 {
         }
     } else if abs(b) > 1e-30 {
         t0 = -c / b;
+    }
+    if P.terrain_a.w > 0.5 {
+        let h0t = earth_terrain_height(o);
+        if h0t <= 0.0 { return 0.0; }
+        var bestT = -1.0;
+        if earth_root_valid(t0) {
+            let r = earth_refine_terrain(o, dn, t0);
+            if r >= 0.0 { bestT = r; }
+        }
+        if earth_root_valid(t1) {
+            let r = earth_refine_terrain(o, dn, t1);
+            if r >= 0.0 && (bestT < 0.0 || r < bestT) { bestT = r; }
+        }
+        if dy < 0.0 {
+            let tg = h0t / (-dy);
+            if earth_root_valid(tg) {
+                let r = earth_refine_terrain(o, dn, tg);
+                if r >= 0.0 && (bestT < 0.0 || r < bestT) { bestT = r; }
+            }
+        }
+        if bestT < 0.0 {
+            // March to bracket the first crossing: an upward or
+            // horizontal ray can still hit a mountain wall ahead even
+            // though it never meets the smooth reference surface.
+            var t = 0.0;
+            var step = 250.0;
+            var prev = 0.0;
+            while t < 2000000.0 {
+                t += step;
+                let p = o + dn * t;
+                if p.y - earth_surface_y(p) > 12000.0 { break; }
+                if earth_terrain_height(p) <= 0.0 {
+                for (var ci = 0; ci < 3; ci++) {
+                    var cand = select(t, prev, ci == 0);
+                    cand = select(cand, 0.5 * (prev + t), ci == 2);
+                    if cand > 0.0001 {
+                        let r = earth_refine_terrain(o, dn, cand);
+                        if r >= 0.0 && (bestT < 0.0 || r < bestT) { bestT = r; }
+                    }
+                }
+                break;
+                }
+                prev = t;
+                step = min(step * 1.5, 5000.0);
+            }
+        }
+        return bestT;
     }
     var best = -1.0;
     if P.earth_c.w < 0.5 {
@@ -985,7 +1144,7 @@ fn start() -> bool {
     if land {
         let dist = end * 1000.0;
         var p = o + d * dist;
-        p.y = earth_surface_y(p) + 0.5;
+        p.y = earth_terrain_surface_y(p) + 0.5;
         let b = shade_ground(p, d, dist, 0u);
         s.l += s.beta * b.direct;
         s.beta *= b.w;
@@ -1047,7 +1206,7 @@ fn scatter() {
     var h = collide(s.o, s.d, end, kn);
     if h.t < 0.0 && g >= 0.0 && g < 25000.0 {
         var p = s.o + s.d * g;
-        p.y = earth_surface_y(p) + 0.5;
+        p.y = earth_terrain_surface_y(p) + 0.5;
         let b = shade_ground(p, s.d, g, 1u);
         s.l += s.beta * b.direct;
         s.beta *= b.w;

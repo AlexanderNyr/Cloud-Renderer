@@ -7,6 +7,7 @@
 //! Earth-centred coordinates in the shaders.  The geoid is represented by the
 //! same height field plus a local quadratic fit of its undulation.
 
+use crate::terrain;
 use glam::{DVec3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -82,6 +83,10 @@ pub struct EarthFrame {
     pub north: DVec3,
     pub up: DVec3,
     pub undulation: GeoidPolynomial,
+    /// Use the real SRTM15 terrain (mountains, seas, lakes) instead of
+    /// the smooth ellipsoid/geoid reference surface for ground hits.
+    pub terrain: bool,
+    cos_lat: f64,
     qa: f64,
     qb: f64,
     qxx: f64,
@@ -203,7 +208,7 @@ impl EarthFrame {
         let qxz = 2.0 * dot_metric(east, north) / 1.0e6;
         let qxy = 2.0 * dot_metric(east, up) / 1.0e6;
         let qzy = 2.0 * dot_metric(north, up) / 1.0e6;
-        Self { model, latitude, longitude, origin, east, north, up, undulation, qa, qb, qxx, qxz, qzz, qxy, qzy }
+        Self { model, latitude, longitude, origin, east, north, up, undulation, terrain: false, cos_lat: phi.cos(), qa, qb, qxx, qxz, qzz, qxy, qzy }
     }
 
     /// Coefficients shared with the WGSL renderers.  Ellipsoid coefficients
@@ -283,6 +288,72 @@ impl EarthFrame {
     pub fn surface_y(&self, x: f64, z: f64) -> f64 {
         let ellipsoid = self.ellipsoid_y(x, z);
         if self.model == EarthModel::Geoid { ellipsoid + self.undulation.at(x, z) } else { ellipsoid }
+    }
+
+    /// Enable or disable real terrain (SRTM15) for ground intersections.
+    /// Cloud baking, atmosphere heights and astronomy keep using the
+    /// smooth reference surface either way.
+    pub fn set_terrain(&mut self, on: bool) {
+        self.terrain = on;
+    }
+
+    /// Geographic coordinates of a local east/north point (meters).
+    /// Linear local approximation: accurate to well under one terrain
+    /// cell (11 km) over the whole 500 km renderer domain.
+    pub fn lat_lon(&self, x: f64, z: f64) -> (f64, f64) {
+        const DEG_PER_M: f64 = 180.0 / (std::f64::consts::PI * EARTH_RADIUS_M);
+        let lat = self.latitude + z * DEG_PER_M;
+        let lon = self.longitude + x * DEG_PER_M / self.cos_lat.max(0.02);
+        (lat, lon)
+    }
+
+    /// Height of the real terrain surface (land, lake surface or sea
+    /// level) above the local ellipsoid tangent point, in meters.
+    /// Oceans and seas sit at sea level (the geoid), land and lakes at
+    /// their SRTM15 elevation above it. Equals `surface_y` when terrain
+    /// is disabled.
+    pub fn terrain_surface_y(&self, x: f64, z: f64) -> f64 {
+        let base = self.surface_y(x, z);
+        if !self.terrain {
+            return base;
+        }
+        let (lat, lon) = self.lat_lon(x, z);
+        let h = terrain::elevation_m(lat, lon);
+        // Sea level is the geoid: in ellipsoid mode the reference
+        // surface does not include the undulation yet.
+        let extra = if self.model == EarthModel::Ellipsoid {
+            self.undulation.at(x, z)
+        } else {
+            0.0
+        };
+        base + extra + h.max(0.0)
+    }
+
+    /// Height above the terrain surface at a local renderer point, meters.
+    pub fn terrain_height_m(&self, p: Vec3) -> f64 {
+        p.y as f64 - self.terrain_surface_y(p.x as f64, p.z as f64)
+    }
+
+    pub(crate) fn terrain_height_m_xyz(&self, x: f64, y: f64, z: f64) -> f64 {
+        y - self.terrain_surface_y(x, z)
+    }
+
+    /// Gradient of the terrain surface (numeric, 1 km central difference).
+    /// Falls back to the analytic reference gradient when terrain is off.
+    pub fn surface_gradient_terrain(&self, x: f64, z: f64) -> (f64, f64) {
+        if !self.terrain {
+            return self.surface_gradient(x, z);
+        }
+        const D: f64 = 1000.0;
+        let gx = (self.terrain_surface_y(x + D, z) - self.terrain_surface_y(x - D, z)) / (2.0 * D);
+        let gz = (self.terrain_surface_y(x, z + D) - self.terrain_surface_y(x, z - D)) / (2.0 * D);
+        (gx, gz)
+    }
+
+    /// Outward normal of the terrain surface in local coordinates.
+    pub fn normal_terrain(&self, p: Vec3) -> Vec3 {
+        let (fx, fz) = self.surface_gradient_terrain(p.x as f64, p.z as f64);
+        Vec3::new(-fx as f32, 1.0, -fz as f32).normalize()
     }
 
     /// Gradient of `surface_y` with respect to local east/north coordinates.
@@ -434,9 +505,40 @@ impl EarthFrame {
         (self.height_m_xyz(x, y, z).abs() < 2.0 && t > 0.0 && t <= MAX_T).then_some(t)
     }
 
+    /// Refine an ellipsoid intersection on the real terrain height field.
+    fn refine_terrain(&self, o: Vec3, d: Vec3, mut t: f64) -> Option<f64> {
+        const MAX_T: f64 = 2_000_000.0;
+        for _ in 0..40 {
+            let x = o.x as f64 + d.x as f64 * t;
+            let y = o.y as f64 + d.y as f64 * t;
+            let z = o.z as f64 + d.z as f64 * t;
+            let h = self.terrain_height_m_xyz(x, y, z);
+            if h.abs() < 0.05 {
+                return (t > 0.0 && t <= MAX_T).then_some(t);
+            }
+            let (fx, fz) = self.surface_gradient_terrain(x, z);
+            let dh = d.y as f64 - fx * d.x as f64 - fz * d.z as f64;
+            if dh.abs() < 1e-12 {
+                break;
+            }
+            let next = (t - h / dh).clamp(0.0, MAX_T);
+            if (next - t).abs() < 0.005 {
+                t = next;
+                break;
+            }
+            t = next;
+        }
+        let x = o.x as f64 + d.x as f64 * t;
+        let y = o.y as f64 + d.y as f64 * t;
+        let z = o.z as f64 + d.z as f64 * t;
+        (self.terrain_height_m_xyz(x, y, z).abs() < 2.0 && t > 0.0 && t <= MAX_T).then_some(t)
+    }
+
     /// Distance to the selected surface along a local ray, in meters.
     /// The ellipsoid uses the exact local quadratic intersection.  The geoid
     /// refines both possible ellipsoid roots on the undulating height field.
+    /// With real terrain enabled, intersections are refined on the SRTM15
+    /// height field instead (sea level where the terrain is below it).
     pub fn ground_hit(&self, o: Vec3, d: Vec3) -> Option<f32> {
         const MAX_T: f64 = 2_000_000.0;
         let h0 = self.height_m(o);
@@ -448,6 +550,56 @@ impl EarthFrame {
         }
         let d = d.normalize();
         let roots = self.ellipsoid_roots(o, d);
+        if self.terrain {
+            let h0t = self.terrain_height_m_xyz(o.x as f64, o.y as f64, o.z as f64);
+            if h0t <= 0.0 {
+                return Some(0.0);
+            }
+            let mut candidates = roots.into_iter().flatten().collect::<Vec<_>>();
+            if d.y < 0.0 {
+                let t = h0t / -(d.y as f64);
+                if t.is_finite() && t > 1e-4 && t <= MAX_T {
+                    candidates.push(t);
+                }
+            }
+            let mut hits = candidates
+                .into_iter()
+                .filter_map(|t| self.refine_terrain(o, d, t))
+                .collect::<Vec<_>>();
+            if hits.is_empty() {
+                // March to bracket the first crossing: an upward or
+                // horizontal ray can still hit a mountain wall ahead even
+                // though it never meets the smooth reference surface
+                // (no ellipsoid root to start Newton from).
+                let mut t = 0.0f64;
+                let mut step = 250.0f64;
+                let mut prev = 0.0f64;
+                while t < MAX_T {
+                    t += step;
+                    let x = o.x as f64 + d.x as f64 * t;
+                    let y = o.y as f64 + d.y as f64 * t;
+                    let z = o.z as f64 + d.z as f64 * t;
+                    // Stop once the ray is far above any possible terrain.
+                    if y - self.surface_y(x, z) > 12000.0 {
+                        break;
+                    }
+                    if self.terrain_height_m_xyz(x, y, z) <= 0.0 {
+                        for cand in [prev, t, 0.5 * (prev + t)] {
+                            if cand > 1e-4 {
+                                if let Some(hit) = self.refine_terrain(o, d, cand) {
+                                    hits.push(hit);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    prev = t;
+                    step = (step * 1.5).min(5000.0);
+                }
+            }
+            hits.sort_by(|a, b| a.total_cmp(b));
+            return hits.first().map(|t| *t as f32);
+        }
         if self.model == EarthModel::Ellipsoid {
             return roots.into_iter().flatten().min_by(|a, b| a.total_cmp(b)).map(|t| t as f32);
         }
@@ -566,5 +718,31 @@ mod tests {
         let h = 100.0;
         assert!((g.observer_vector(h).length() - e.observer_vector(h).length()).abs() > 0.001);
         assert!((g.atmosphere_radius_km() - e.atmosphere_radius_km()).abs() > 0.001);
+    }
+
+    #[test]
+    fn terrain_surface_follows_real_elevation() {
+        // Everest area: the terrain surface is thousands of metres above
+        // the geoid reference surface.
+        let mut e = EarthFrame::new(27.99, 86.93, EarthModel::Geoid);
+        e.set_terrain(true);
+        assert!(e.terrain_surface_y(0.0, 0.0) > 4000.0, "{}", e.terrain_surface_y(0.0, 0.0));
+        // With terrain off, terrain_surface_y is exactly the reference surface.
+        let off = EarthFrame::new(27.99, 86.93, EarthModel::Geoid);
+        assert!((off.terrain_surface_y(0.0, 0.0) - off.surface_y(0.0, 0.0)).abs() < 1e-9);
+        // A downward ray from 10 km above the terrain hits the terrain.
+        let o = Vec3::new(0.0, e.terrain_surface_y(0.0, 0.0) as f32 + 10000.0, 0.0);
+        let t = e.ground_hit(o, -Vec3::Y).unwrap();
+        assert!((t - 10000.0).abs() < 1.0, "{t}");
+        // In the open Pacific the terrain surface is sea level, not bathymetry.
+        let mut p = EarthFrame::new(0.0, -150.0, EarthModel::Geoid);
+        p.set_terrain(true);
+        let sea = p.terrain_surface_y(0.0, 0.0);
+        let plain = p.surface_y(0.0, 0.0);
+        assert!((sea - plain).abs() < 2.0, "sea {sea} vs plain {plain}");
+        // Ellipsoid and geoid models agree on the terrain surface datum.
+        let mut pe = EarthFrame::new(0.0, -150.0, EarthModel::Ellipsoid);
+        pe.set_terrain(true);
+        assert!((pe.terrain_surface_y(0.0, 0.0) - sea).abs() < 2.0);
     }
 }

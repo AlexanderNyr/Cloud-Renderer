@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "全景图绕垂直轴旋转。",
   "Distance to the sharp plane.": "到清晰平面的距离。",
   "Three to sixteen blades make a polygonal aperture.": "三到十六个叶片形成多边形光圈。",
-  "Could not save: {}": "无法保存：{}"
+  "Could not save: {}": "无法保存：{}",
+  "Real Earth terrain (SRTM15)": "真实地形 (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "来自 SRTM15+V2.7 的真实地形、海洋、湖泊和河流（0.1° 网格）。关闭 = 光滑的椭球/大地水准面参考面。"
 }

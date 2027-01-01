@@ -1,0 +1,8 @@
+# Terrain and geoid grids are binary payloads embedded in the executables.
+# Mark them binary so diffs/patches carry exact bytes (no whitespace or
+# line-ending mangling on Windows checkouts).
+assets/earth/srtm15-06m.i16 -text -diff
+assets/earth/hydro-06m.bits -text -diff
+assets/geoid/egm2008-5.u16 -text -diff
+assets/fonts/*.otf -text -diff
+examples/*.png -text -diff

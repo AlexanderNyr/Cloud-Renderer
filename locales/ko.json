@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "파노라마를 수직 축 중심으로 회전합니다.",
   "Distance to the sharp plane.": "초점면까지의 거리.",
   "Three to sixteen blades make a polygonal aperture.": "3개에서 16개의 날개가 다각형 조리개를 만듭니다.",
-  "Could not save: {}": "저장할 수 없음: {}"
+  "Could not save: {}": "저장할 수 없음: {}",
+  "Real Earth terrain (SRTM15)": "실제 지구 지형 (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "SRTM15+V2.7의 실제 지형, 바다, 호수, 강 (0.1° 격자). 꺼짐 = 매끄러운 타원체/지오이드 기준면."
 }

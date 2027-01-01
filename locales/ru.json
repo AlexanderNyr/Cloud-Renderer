@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "Поворот панорамы вокруг вертикальной оси.",
   "Distance to the sharp plane.": "Дистанция до плоскости резкости.",
   "Three to sixteen blades make a polygonal aperture.": "От трёх до шестнадцати лепестков делают многоугольную диафрагму.",
-  "Could not save: {}": "Не удалось сохранить: {}"
+  "Could not save: {}": "Не удалось сохранить: {}",
+  "Real Earth terrain (SRTM15)": "Настоящий рельеф Земли (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "Настоящие горы, океаны, озёра и реки из SRTM15+V2.7 (сетка 0.1°). Выкл = гладкая эллипсоидальная/геоидная поверхность."
 }

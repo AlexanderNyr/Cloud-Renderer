@@ -303,5 +303,7 @@
   "Rotation of the panorama around the vertical axis.": "Drehung des Panoramas um die Vertikale Achse.",
   "Distance to the sharp plane.": "Abstand zur Schärfenebene.",
   "Three to sixteen blades make a polygonal aperture.": "Drei bis sechzehn Lamellen ergeben eine polygonale Blende.",
-  "Could not save: {}": "Konnte nicht speichern: {}"
+  "Could not save: {}": "Konnte nicht speichern: {}",
+  "Real Earth terrain (SRTM15)": "Echtes Erdterrain (SRTM15)",
+  "Real topography, oceans, lakes and rivers from SRTM15+V2.7 (0.1 degree grid). Off = smooth ellipsoid/geoid reference surface.": "Echte Topografie, Ozeane, Seen und Flüsse aus SRTM15+V2.7 (0,1°-Raster). Aus = glatte Ellipsoid-/Geoid-Referenzfläche."
 }

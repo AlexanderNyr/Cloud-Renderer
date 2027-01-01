@@ -5,6 +5,7 @@
 //! kilometres.  It is intentionally a separate path: a whole planet must not
 //! be squeezed into the local 500 km cloud domain.
 use crate::earth::EarthFrame;
+use crate::terrain;
 use crate::render::{Film, Progress, Scene};
 use crate::settings::{Projection, Settings};
 use glam::{Vec2, Vec3, Vec4};
@@ -45,6 +46,7 @@ pub struct View {
     pub ozone: f32,
     pub ground_albedo: Vec3,
     pub water_color: Vec3,
+    pub terrain: bool,
     pub seed: u32,
 }
 
@@ -121,6 +123,7 @@ impl View {
             ozone: s.atmosphere.ozone,
             ground_albedo: Vec3::from(s.atmosphere.ground_albedo),
             water_color: Vec3::from(s.ground.water_color),
+            terrain: s.ground.terrain,
             seed: s.quality.seed,
         }
     }
@@ -241,17 +244,59 @@ fn cloud_density(view: &View, normal: Vec3) -> f32 {
 
 fn surface_color(view: &View, p: Vec3) -> Vec3 {
     let n = p.normalize();
-    let broad = fbm(n * 3.4 + Vec3::new(4.2, 1.3, 8.1));
     let detail = fbm(n * 17.0 + Vec3::new(1.0, 7.0, 2.0));
-    let land = smoothstep(0.43, 0.54, broad + (detail - 0.5) * 0.16);
-    let ocean = Vec3::new(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + view.water_color * 0.15;
-    let desert = smoothstep(0.52, 0.68, fbm(n * 5.0 + Vec3::new(8.0, 2.0, 1.0)));
-    let terrain = (Vec3::new(0.12, 0.22, 0.055) * (0.5 + detail))
-        .lerp(Vec3::new(0.42, 0.30, 0.14), desert * 0.65);
-    let terrain = terrain.lerp(view.ground_albedo.max(Vec3::new(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
-    let ice = smoothstep(0.91, 0.985, n.z.abs() + (detail - 0.5) * 0.08);
-    let mut albedo = ocean.lerp(terrain, land);
-    albedo = albedo.lerp(Vec3::new(0.62, 0.72, 0.80), ice);
+    let (albedo, land_factor) = if view.terrain {
+        // Real SRTM15 terrain: continents, oceans, seas, lakes and rivers
+        // at their real locations (see `terrain.rs`). ECEF here uses
+        // x = cos(lat)cos(lon), y = cos(lat)sin(lon), z = sin(lat).
+        let lat = n.z.clamp(-1.0, 1.0).asin().to_degrees() as f64;
+        let lon = n.y.atan2(n.x).to_degrees() as f64;
+        let elev = terrain::elevation_m(lat, lon);
+        let water = elev < 0.0 || terrain::is_lake(lat, lon);
+        let river = !water && terrain::is_river(lat, lon);
+        // Hillshade from the real elevation gradient (0.5 degree samples).
+        let d = 0.5f64;
+        let e_e = terrain::elevation_m(lat, lon + d) - terrain::elevation_m(lat, lon - d);
+        let e_n = terrain::elevation_m(lat + d, lon) - terrain::elevation_m(lat - d, lon);
+        let (sl, cl) = lat.to_radians().sin_cos();
+        let (so, co) = lon.to_radians().sin_cos();
+        let east = Vec3::new(-so as f32, co as f32, 0.0);
+        let north = Vec3::new((-sl * co) as f32, (-sl * so) as f32, cl as f32);
+        let sun_e = view.sun.dot(east);
+        let sun_n = view.sun.dot(north);
+        let shade = (1.0 - (e_e * sun_e as f64 + e_n * sun_n as f64) * 0.00015).clamp(0.55, 1.35) as f32;
+        let slope = ((e_e * e_e + e_n * e_n).sqrt() / 111000.0) as f32;
+        let ocean = Vec3::new(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + view.water_color * 0.15;
+        let snowline = (2800.0 - 25.0 * lat.abs() as f32).max(600.0);
+        let snow = smoothstep(snowline, snowline + 400.0, elev as f32);
+        let rock = smoothstep(0.008, 0.025, slope);
+        let sand = smoothstep(20.0, 2.0, elev as f32);
+        let desert = smoothstep(0.52, 0.68, fbm(n * 5.0 + Vec3::new(8.0, 2.0, 1.0)));
+        let mut land_col = Vec3::new(0.12, 0.22, 0.055) * (0.5 + detail);
+        land_col = land_col.lerp(Vec3::new(0.42, 0.30, 0.14), desert * 0.65);
+        land_col = land_col.lerp(Vec3::new(0.55, 0.48, 0.32), sand);
+        land_col = land_col.lerp(Vec3::new(0.32, 0.30, 0.28), rock);
+        land_col = land_col.lerp(view.ground_albedo.max(Vec3::new(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
+        land_col = land_col.lerp(Vec3::new(0.62, 0.72, 0.80), snow);
+        let mut albedo = if water { ocean } else { land_col };
+        if river {
+            albedo = albedo.lerp(Vec3::new(0.02, 0.12, 0.35), 0.65);
+        }
+        (albedo * shade, if water { 0.0 } else { 1.0 })
+    } else {
+        // Procedural fallback (terrain disabled): invented continents.
+        let broad = fbm(n * 3.4 + Vec3::new(4.2, 1.3, 8.1));
+        let land = smoothstep(0.43, 0.54, broad + (detail - 0.5) * 0.16);
+        let ocean = Vec3::new(0.008, 0.055, 0.18) * (0.55 + detail * 0.9) + view.water_color * 0.15;
+        let desert = smoothstep(0.52, 0.68, fbm(n * 5.0 + Vec3::new(8.0, 2.0, 1.0)));
+        let terrain = (Vec3::new(0.12, 0.22, 0.055) * (0.5 + detail))
+            .lerp(Vec3::new(0.42, 0.30, 0.14), desert * 0.65);
+        let terrain = terrain.lerp(view.ground_albedo.max(Vec3::new(0.025, 0.035, 0.018)) * (0.45 + detail), 0.18);
+        let ice = smoothstep(0.91, 0.985, n.z.abs() + (detail - 0.5) * 0.08);
+        let mut albedo = ocean.lerp(terrain, land);
+        albedo = albedo.lerp(Vec3::new(0.62, 0.72, 0.80), ice);
+        (albedo, land)
+    };
     let ndl = n.dot(view.sun);
     let day = smoothstep(-0.16, 0.22, ndl);
     let direct = view.sun_color * ndl.max(0.0) * 2.2;
@@ -259,7 +304,7 @@ fn surface_color(view: &View, p: Vec3) -> Vec3 {
     let mut color = albedo * (direct * day + ambient);
     // A few faint lights make the night side readable without pretending to
     // be a city-light dataset.
-    let lights = land * (1.0 - day) * smoothstep(0.62, 0.82, detail) * 0.12;
+    let lights = land_factor * (1.0 - day) * smoothstep(0.62, 0.82, detail) * 0.12;
     color += Vec3::new(1.0, 0.55, 0.18) * lights;
     if view.clouds {
         let cloud = cloud_density(view, n);
@@ -560,6 +605,8 @@ pub(crate) struct GpuParams {
     pub ground: [f32; 4],
     pub water: [f32; 4],
     pub moon: [f32; 4],
+    /// x: real terrain on (1.0), rest unused (grid is a separate buffer).
+    pub terrain: [f32; 4],
 }
 
 fn af(v: Vec3) -> [f32; 4] {
@@ -585,6 +632,7 @@ pub(crate) fn gpu_params(sc: &Scene, pass: u32, first_row: u32) -> GpuParams {
         ground: [v.ground_albedo.x, v.ground_albedo.y, v.ground_albedo.z, 1.0],
         water: [v.water_color.x, v.water_color.y, v.water_color.z, 1.0],
         moon: [moon.direction.x, moon.direction.y, moon.direction.z, moon.angular_radius],
+        terrain: [s.ground.terrain as u32 as f32, 0.0, 0.0, 0.0],
     }
 }
 
@@ -683,6 +731,34 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         let t = Settings::parse(&text).unwrap();
         assert_eq!(t.planet, s.planet);
+    }
+
+    #[test]
+    fn real_surface_is_water_in_pacific_and_land_in_sahara() {
+        let mut s = Settings::default();
+        s.planet.enabled = true;
+        s.quality.device = crate::settings::Device::Cpu;
+        let mut cache = crate::render::Cache::default();
+        let p = Progress::default();
+        let sc = Scene::build(&s, &mut cache, &p).unwrap();
+        let mut v = View::new(&sc);
+        assert!(v.terrain, "default settings must enable real terrain");
+        // Aim the sun at each point in turn so lighting does not hide
+        // the surface colour (night-side ambient light is blue).
+        let at = |v: &mut View, lat: f32, lon: f32| {
+            let p = position(lat, lon, 1000.0);
+            v.sun = p.normalize();
+            surface_color(v, p)
+        };
+        // Open Pacific (0, -150): deep blue water.
+        let pacific = at(&mut v, 0.0, -150.0);
+        assert!(pacific.z > pacific.x * 2.0, "{pacific}");
+        // Sahara (23, 12): sandy land, red channel above blue.
+        let sahara = at(&mut v, 23.0, 12.0);
+        assert!(sahara.x > sahara.z, "{sahara}");
+        // Great Lakes (47, -88): lake water, blue dominant.
+        let lakes = at(&mut v, 47.0, -88.0);
+        assert!(lakes.z > lakes.x, "{lakes}");
     }
 
     #[test]
