@@ -46,6 +46,8 @@ pub struct Gpu {
     pipeline: wgpu::ComputePipeline,
     /// The realtime shader, compiled when first needed.
     live: OnceLock<Result<wgpu::ComputePipeline, String>>,
+    /// The analytical planet shader is independent of the local voxel shader.
+    planet: OnceLock<Result<wgpu::ComputePipeline, String>>,
     live_asked: std::sync::atomic::AtomicBool,
     cache: Option<wgpu::PipelineCache>,
     cache_file: Option<std::path::PathBuf>,
@@ -176,6 +178,7 @@ fn open(want: &str) -> Result<Gpu, String> {
     let compiled_in = start.elapsed().as_secs_f32();
     let g = Gpu {
         live: OnceLock::new(),
+        planet: OnceLock::new(),
         live_asked: Default::default(),
         cache,
         cache_file,
@@ -342,6 +345,73 @@ impl Gpu {
             .as_ref()
             .map_err(|e| e.clone())
     }
+    fn planet_pipeline(&self) -> Result<&wgpu::ComputePipeline, String> {
+        self.planet
+            .get_or_init(|| {
+                let module = shader(&self.device, include_str!("planet.wgsl"));
+                let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("planet"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: self.cache.as_ref(),
+                });
+                self.check()?;
+                self.keep_shaders();
+                Ok(pipeline)
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
+    /// Render one analytical planet frame, in bounded row strips.  The returned
+    /// vectors are linear RGB plus alpha, ready for `Film::add_planet_frame`.
+    pub(crate) fn planet_frame(&self, sc: &Scene, pass: u32) -> Result<Vec<glam::Vec4>, String> {
+        use wgpu::BufferUsages as U;
+        let w = sc.s.quality.width as usize;
+        let h = sc.s.quality.height as usize;
+        if w == 0 || h == 0 {
+            return Ok(vec![]);
+        }
+        let pipeline = self.planet_pipeline()?;
+        // About 16 MB of pixels per strip, and at most 16384 workgroups.
+        let rows = ((1 << 20) / w).max(1).min(h);
+        let mut result = Vec::with_capacity(w * h);
+        for first in (0..h).step_by(rows) {
+            let count = w * (h - first).min(rows);
+            let bytes = (count * 16) as u64;
+            let params = crate::planet::gpu_params(sc, pass, first as u32);
+            let uniform = self.buffer("planet parameters", std::mem::size_of::<crate::planet::GpuParams>() as u64, U::UNIFORM | U::COPY_DST)?;
+            self.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let output = self.buffer("planet pixels", bytes, U::STORAGE | U::COPY_SRC)?;
+            let back = self.buffer("planet pixels back", bytes, U::MAP_READ | U::COPY_DST)?;
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("planet"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                ],
+            });
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(count.div_ceil(64) as u32, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &back, 0, bytes);
+            self.queue.submit([encoder.finish()]);
+            self.check()?;
+            let strip = self.read(&back, bytes, |b| {
+                bytemuck::pod_collect_to_vec::<u8, f32>(b).chunks_exact(4).map(glam::Vec4::from_slice).collect::<Vec<_>>()
+            })?;
+            result.extend(strip);
+        }
+        Ok(result)
+    }
+
     /// Whether the realtime shader is compiled. The first call starts that in the background.
     pub(crate) fn live_ready(this: &Arc<Gpu>) -> Option<Result<(), String>> {
         if !this.live_asked.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -435,6 +505,46 @@ impl Gpu {
         }
         *g = Some((vols.to_vec(), b.clone()));
         Ok(b)
+    }
+}
+
+/// GPU entry point used by the analytical planet renderer.  Initialization is
+/// asynchronous, just as it is for the local renderer; the caller falls back to
+/// CPU while the driver is starting.
+pub(crate) fn planet_frame(sc: &Scene, pass: u32) -> Result<Vec<glam::Vec4>, String> {
+    if sc.s.quality.device == crate::settings::Device::Cpu {
+        return Err("CPU was requested".into());
+    }
+    match get(&sc.s.quality.gpu) {
+        State::Ready(g) => g.planet_frame(sc, pass),
+        State::Starting => Err("the graphics driver is starting".into()),
+        State::Failed(e) => Err(e),
+    }
+}
+
+/// Offline GPU-only rendering waits for asynchronous device initialization,
+/// like `gpu_loop` does for the local path tracer. Realtime uses the
+/// non-blocking `planet_frame` instead.
+pub(crate) fn planet_frame_offline(
+    sc: &Scene,
+    pass: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<glam::Vec4>, String> {
+    if sc.s.quality.device == crate::settings::Device::Gpu {
+        while matches!(get(&sc.s.quality.gpu), State::Starting) {
+            if cancel() {
+                return Err("cancelled".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    planet_frame(sc, pass)
+}
+
+pub(crate) fn planet_card_name(sc: &Scene) -> String {
+    match get(&sc.s.quality.gpu) {
+        State::Ready(g) => g.name.clone(),
+        _ => "GPU".into(),
     }
 }
 
@@ -924,6 +1034,10 @@ mod tests {
         let live = [src, include_str!("live.wgsl")].concat();
         let l = naga::front::wgsl::parse_str(&live).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&live)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&l).unwrap();
+        let planet = include_str!("planet.wgsl");
+        let pm = naga::front::wgsl::parse_str(planet).unwrap_or_else(|e| panic!("{}", e.emit_to_string(planet)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&pm).unwrap();
+        assert_eq!(std::mem::size_of::<crate::planet::GpuParams>(), 14 * 16);
         let get = |name: &str| {
             let t = m.types.iter().find(|t| t.1.name.as_deref() == Some(name)).unwrap().1;
             let naga::TypeInner::Struct { members, span } = &t.inner else { panic!("{name}") };

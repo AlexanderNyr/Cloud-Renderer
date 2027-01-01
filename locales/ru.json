@@ -281,5 +281,21 @@
   "Focus distance, m": "Расстояние фокуса, м",
   "Aperture / bokeh": "Диафрагма / боке",
   "Bokeh blades (0 = circle)": "Лепестки боке (0 = круг)",
-  "Shape evolution / s": "Эволюция формы / с"
+  "Shape evolution / s": "Эволюция формы / с",
+  "Planetary / orbital view": "Планетарный / орбитальный вид",
+  "Planet scale (free flight around Earth)": "Планетарный масштаб (свободный полёт вокруг Земли)",
+  "Earth-centred kilometres; local voxel domains are not used.": "Километры в земле-центрированной системе; локальные voxel-домены не используются.",
+  "Latitude, °": "Широта, °",
+  "Longitude, °": "Долгота, °",
+  "Altitude, km": "Высота, км",
+  "Look at Earth": "Смотреть на Землю",
+  "Global cloud shell": "Глобальный облачный слой",
+  "Cloud coverage": "Покрытие облаками",
+  "Realtime: WASD flies, Q/E changes altitude, drag looks around.": "Realtime: WASD — полёт, Q/E — высота, перетаскивание — обзор.",
+  "Position is set in Planetary / orbital view.": "Позиция задаётся в разделе «Планетарный / орбитальный вид».",
+  "Flight speed, km/s": "Скорость полёта, км/с",
+  "Geocentric latitude, north positive.": "Геоцентрическая широта; север положительный.",
+  "East positive; flight wraps at the date line.": "Восток положительный; полёт переходит через линию перемены дат.",
+  "Height above the spherical Earth reference surface.": "Высота над сферической эталонной поверхностью Земли.",
+  "Procedural clouds around the whole planet.": "Процедурные облака по всей планете."
 }

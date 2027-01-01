@@ -179,6 +179,10 @@ pub struct Fast {
 }
 impl Fast {
     pub fn frame(&mut self, sc: &Scene, index: u32) -> Vec<glam::Vec4> {
+        if sc.s.planet.enabled {
+            self.card = None;
+            return crate::planet::realtime(sc, index);
+        }
         let q = &sc.s.quality;
         let g = match live::card(q) {
             Ok(g) => g,

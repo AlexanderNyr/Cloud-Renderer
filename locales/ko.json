@@ -281,5 +281,21 @@
   "Focus distance, m": "초점 거리, m",
   "Aperture / bokeh": "조리개 / 보케",
   "Bokeh blades (0 = circle)": "보케 날개 (0 = 원)",
-  "Shape evolution / s": "형상 변화 / s"
+  "Shape evolution / s": "형상 변화 / s",
+  "Planetary / orbital view": "행성 / 궤도 보기",
+  "Planet scale (free flight around Earth)": "행성 규모 (지구를 자유롭게 비행)",
+  "Earth-centred kilometres; local voxel domains are not used.": "지구 중심 킬로미터; 로컬 복셀 도메인은 사용하지 않습니다.",
+  "Latitude, °": "위도, °",
+  "Longitude, °": "경도, °",
+  "Altitude, km": "고도, km",
+  "Look at Earth": "지구 보기",
+  "Global cloud shell": "전역 구름층",
+  "Cloud coverage": "구름 양",
+  "Realtime: WASD flies, Q/E changes altitude, drag looks around.": "실시간: WASD 비행, Q/E 고도 변경, 드래그하여 보기.",
+  "Position is set in Planetary / orbital view.": "위치는 행성 / 궤도 보기에서 설정합니다.",
+  "Flight speed, km/s": "비행 속도, km/s",
+  "Geocentric latitude, north positive.": "지심 위도; 북쪽이 양수입니다.",
+  "East positive; flight wraps at the date line.": "동쪽이 양수이며, 비행은 날짜 변경선을 넘습니다.",
+  "Height above the spherical Earth reference surface.": "구형 지구 기준면 위의 고도.",
+  "Procedural clouds around the whole planet.": "행성 전체의 절차적 구름."
 }

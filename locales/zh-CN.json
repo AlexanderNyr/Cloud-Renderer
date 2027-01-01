@@ -281,5 +281,21 @@
   "Focus distance, m": "聚焦距离，米",
   "Aperture / bokeh": "光圈 / 虚化",
   "Bokeh blades (0 = circle)": "虚化叶片（0 = 圆形）",
-  "Shape evolution / s": "形状演化 / 秒"
+  "Shape evolution / s": "形状演化 / 秒",
+  "Planetary / orbital view": "行星 / 轨道视图",
+  "Planet scale (free flight around Earth)": "行星尺度（自由飞行环绕地球）",
+  "Earth-centred kilometres; local voxel domains are not used.": "以地球为中心的公里；不使用局部体素域。",
+  "Latitude, °": "纬度，°",
+  "Longitude, °": "经度，°",
+  "Altitude, km": "高度，千米",
+  "Look at Earth": "看向地球",
+  "Global cloud shell": "全球云层",
+  "Cloud coverage": "云量",
+  "Realtime: WASD flies, Q/E changes altitude, drag looks around.": "实时：WASD 飞行，Q/E 改变高度，拖动查看。",
+  "Position is set in Planetary / orbital view.": "位置在“行星 / 轨道视图”中设置。",
+  "Flight speed, km/s": "飞行速度，千米/秒",
+  "Geocentric latitude, north positive.": "地心纬度，北为正。",
+  "East positive; flight wraps at the date line.": "东为正；飞行会跨过日期变更线。",
+  "Height above the spherical Earth reference surface.": "球形地球参考面之上的高度。",
+  "Procedural clouds around the whole planet.": "整个行星上的程序化云。"
 }

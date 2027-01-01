@@ -254,6 +254,39 @@ impl Default for Ground {
     }
 }
 
+/// A planet-scale camera and analytical Earth view. Distances in this section
+/// are kilometres, unlike the local cloud camera whose `alt` is in metres.
+/// Keeping these values separate means old local projects keep their meaning.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanetCfg {
+    pub enabled: bool,
+    /// Geocentric latitude, degrees north.
+    pub latitude: f32,
+    /// Geocentric longitude, degrees east. Navigation wraps this value.
+    pub longitude: f32,
+    /// Height above the spherical reference surface, km.
+    pub altitude_km: f32,
+    /// Point the camera at Earth's centre. Dragging the picture selects free look.
+    pub look_at_earth: bool,
+    /// Procedural global cloud shell; local voxel layers are not baked in this mode.
+    pub clouds: bool,
+    pub cloud_coverage: f32,
+}
+impl Default for PlanetCfg {
+    fn default() -> Self {
+        PlanetCfg {
+            enabled: false,
+            latitude: 55.7864,
+            longitude: 49.1065,
+            altitude_km: 35_786.0,
+            look_at_earth: true,
+            clouds: true,
+            cloud_coverage: 0.55,
+        }
+    }
+}
+
 /// An equirectangular HDR environment. The image is loaded when a scene is
 /// built, so project files stay small and can refer to an external HDRI.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -422,6 +455,7 @@ pub struct Settings {
     pub ground: Ground,
     pub environment: Environment,
     pub camera: Camera,
+    pub planet: PlanetCfg,
     pub quality: Quality,
     pub post: Post,
     pub animation: Animation,
@@ -436,6 +470,7 @@ impl Default for Settings {
             ground: Default::default(),
             environment: Default::default(),
             camera: Default::default(),
+            planet: Default::default(),
             quality: Default::default(),
             post: Default::default(),
             animation: Default::default(),
@@ -630,6 +665,11 @@ impl Settings {
         lim(&mut c.focus_distance, 1.0, 10_000_000.0);
         lim(&mut c.aperture, 0.0, 1.0);
         c.bokeh_blades = c.bokeh_blades.clamp(0, 16);
+        let p = &mut self.planet;
+        lim(&mut p.latitude, -90.0, 90.0);
+        lim(&mut p.longitude, -3600.0, 3600.0);
+        lim(&mut p.altitude_km, 0.001, 1_000_000.0);
+        lim(&mut p.cloud_coverage, 0.0, 1.0);
         let q = &mut self.quality;
         q.width = q.width.clamp(1, 32768);
         q.height = q.height.clamp(1, 32768);

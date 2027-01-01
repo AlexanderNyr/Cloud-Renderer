@@ -281,5 +281,21 @@
   "Focus distance, m": "Distance de mise au point, m",
   "Aperture / bokeh": "Ouverture / bokeh",
   "Bokeh blades (0 = circle)": "Lamelles de bokeh (0 = cercle)",
-  "Shape evolution / s": "Évolution de la forme / s"
+  "Shape evolution / s": "Évolution de la forme / s",
+  "Planetary / orbital view": "Vue planétaire / orbitale",
+  "Planet scale (free flight around Earth)": "Échelle planétaire (vol libre autour de la Terre)",
+  "Earth-centred kilometres; local voxel domains are not used.": "Kilomètres dans un système centré sur la Terre ; les domaines voxel locaux ne sont pas utilisés.",
+  "Latitude, °": "Latitude, °",
+  "Longitude, °": "Longitude, °",
+  "Altitude, km": "Altitude, km",
+  "Look at Earth": "Regarder la Terre",
+  "Global cloud shell": "Couche de nuages globale",
+  "Cloud coverage": "Couverture nuageuse",
+  "Realtime: WASD flies, Q/E changes altitude, drag looks around.": "Temps réel : WASD vole, Q/E change l’altitude, glisser pour regarder.",
+  "Position is set in Planetary / orbital view.": "La position se règle dans Vue planétaire / orbitale.",
+  "Flight speed, km/s": "Vitesse de vol, km/s",
+  "Geocentric latitude, north positive.": "Latitude géocentrique ; le nord est positif.",
+  "East positive; flight wraps at the date line.": "L’est est positif ; le vol passe la ligne de changement de date.",
+  "Height above the spherical Earth reference surface.": "Hauteur au-dessus de la surface de référence sphérique de la Terre.",
+  "Procedural clouds around the whole planet.": "Nuages procéduraux autour de toute la planète."
 }

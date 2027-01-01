@@ -39,6 +39,23 @@ This view uses ray marching instead of path tracing. The light scattered many ti
 fitted to the path tracer, so it is close but not equal: thick layers seen from above, storms and fog come out
 darker (by up to about 30%). Press "Render" for the exact picture.
 
+## Planet-scale and orbital view
+
+Enable **Planetary / orbital view** for a separate Earth-centred renderer. Latitude and longitude are in degrees;
+altitude is in kilometres and can go far beyond the local cloud camera's limits. **Look at Earth** centres the
+planet; dragging the preview switches to free look. In realtime, W A S D follows great circles, Q/E changes
+altitude, and Shift increases speed. The global procedural cloud shell, atmospheric limb, Sun/Moon and star field
+do not depend on the local 500 km voxel domain. The original local cloud renderer remains available when this
+mode is off.
+
+The same mode can be rendered from the command line, for example:
+
+    CloudRenderCli --set planet.enabled=true --set planet.altitude_km=35786 --size 1280x720 --spp 32 --device both --out earth.png
+
+Project JSON stores the `planet` section (`enabled`, `latitude`, `longitude`, `altitude_km`, `look_at_earth`,
+`clouds`, and `cloud_coverage`). Offline CPU and GPU rendering and the realtime CPU/GPU path use the same
+Earth-centred camera and analytical scene.
+
 ## Video
 
 The section "Video" makes MP4 files (H.264, no extra programs needed):

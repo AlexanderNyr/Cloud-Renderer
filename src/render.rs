@@ -9,7 +9,7 @@ use crate::phase::around;
 use crate::rng::Rng;
 use crate::settings::*;
 use crate::volume::Volume;
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Vec3, Vec4};
 use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -41,6 +41,10 @@ pub struct Scene {
 pub struct Cache {
     layers: Vec<(CloudLayer, f32, EarthFrame, Arc<Volume>)>,
     air: Option<(crate::settings::Atmosphere, SunCfg, SkyCfg, f32, Arc<Atmosphere>)>,
+    /// Planet Scene needs an Atmosphere value for the shared Scene type, but
+    /// its analytical tracer does not sample it. Cache it separately so orbital
+    /// camera motion does not rebuild the local atmospheric tables.
+    planet_air: Option<(crate::settings::Atmosphere, SunCfg, SkyCfg, Arc<Atmosphere>)>,
     environment: Option<(Environment, Arc<EnvironmentMap>)>,
     /// A less accurate sky, for realtime.
     pub quick: bool,
@@ -126,6 +130,23 @@ impl Film {
         }
         *g = vec![];
     }
+    /// Add one analytical planet frame to the same accumulation buffer used by
+    /// the path tracer.  Each pixel contributes one sample.
+    pub(crate) fn add_planet_frame(&self, frame: &[Vec4]) {
+        if frame.len() != self.w * self.h {
+            return;
+        }
+        for (i, c) in frame.iter().enumerate() {
+            let m = lum(c.truncate());
+            self.rows[i / self.w].lock().unwrap()[i % self.w].add(&Px {
+                sum: c.truncate().into(),
+                alpha: c.w,
+                lum: m,
+                lum2: m * m,
+                n: 1,
+            });
+        }
+    }
     pub fn snapshot(&self) -> Hdr {
         let mut o = Hdr { w: self.w, h: self.h, ..Default::default() };
         // Locked for the whole snapshot, so that a merge cannot count samples twice.
@@ -163,6 +184,30 @@ impl Scene {
         };
         let s = &resolved;
         *p.environment_error.lock().unwrap() = None;
+        if s.planet.enabled {
+            // Planet mode is analytical and Earth-centred.  In particular, do
+            // not bake the local voxel layers or load a local HDRI here.
+            p.baking.store(false, Ordering::Relaxed);
+            let earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
+            let atm = match &cache.planet_air {
+                Some((a, b, k, air)) if a == &s.atmosphere && b == &s.sun && k == &s.sky => air.clone(),
+                _ => Arc::new(Atmosphere::new(&s.atmosphere, &s.sun, 0.0)),
+            };
+            cache.planet_air = Some((s.atmosphere.clone(), s.sun.clone(), s.sky.clone(), atm.clone()));
+            return Some(Scene {
+                sky,
+                earth,
+                vols: vec![],
+                atm,
+                environment: None,
+                drift: Vec3::ZERO,
+                basis: Mat3::IDENTITY,
+                pos: Vec3::ZERO,
+                noise: Field { dom: (1.0, 1.0), seed: 99 },
+                max_dist: 1.0,
+                s: resolved.clone(),
+            });
+        }
         let environment = if s.environment.enabled && !s.environment.path.is_empty() {
             if let Some((cfg, map)) = &cache.environment {
                 if cfg == &s.environment {
@@ -812,6 +857,10 @@ impl Queue {
 /// Accumulates samples up to `target` passes, cancellation, the time limit or the noise threshold.
 /// Calling again with a larger `target` continues the render.
 pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
+    if sc.s.planet.enabled {
+        crate::planet::render(sc, film, p, target);
+        return;
+    }
     let q = &sc.s.quality;
     let start = Instant::now();
     let (w, h) = (film.w, film.h);

@@ -10,6 +10,7 @@ pub mod live;
 pub mod noise;
 pub mod phase;
 pub mod post;
+pub mod planet;
 pub mod project;
 pub mod render;
 pub mod rng;

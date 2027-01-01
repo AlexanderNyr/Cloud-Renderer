@@ -67,6 +67,8 @@ struct App {
     shot: Option<Shot>,
     /// Flight speed, m/s.
     speed: f32,
+    /// Planetary flight speed, km/s.
+    planet_speed: f32,
     moved: Instant,
     /// Start of the playback of the camera path.
     play: Option<Instant>,
@@ -146,6 +148,7 @@ impl App {
             place: [960, 540],
             shot: None,
             speed: 300.0,
+            planet_speed: 7.5,
             moved: Instant::now(),
             play: None,
             film: None,
@@ -357,7 +360,11 @@ impl App {
             });
             if way != [0.0; 3] {
                 self.play = None;
-                fly(&mut self.s.camera, way, self.speed * dt);
+                if self.s.planet.enabled {
+                    cloud_render::planet::fly(&mut self.s, way, self.planet_speed * dt);
+                } else {
+                    fly(&mut self.s.camera, way, self.speed * dt);
+                }
                 ctx.request_repaint();
             }
         }
@@ -821,6 +828,20 @@ impl App {
         ui.separator();
 
         let s = &mut self.s;
+        section(ui, "Planetary / orbital view", false, |ui| {
+            let p = &mut s.planet;
+            ui.checkbox(&mut p.enabled, tr("Planet scale (free flight around Earth)"));
+            if p.enabled {
+                ui.label(tr("Earth-centred kilometres; local voxel domains are not used."));
+                num(ui, &mut p.latitude, -90.0..=90.0, "Latitude, °", "Geocentric latitude, north positive.");
+                num(ui, &mut p.longitude, -180.0..=180.0, "Longitude, °", "East positive; flight wraps at the date line.");
+                log(ui, &mut p.altitude_km, 0.001..=1_000_000.0, "Altitude, km", "Height above the spherical Earth reference surface.");
+                ui.checkbox(&mut p.look_at_earth, tr("Look at Earth"));
+                ui.checkbox(&mut p.clouds, tr("Global cloud shell"));
+                num(ui, &mut p.cloud_coverage, 0.0..=1.0, "Cloud coverage", "Procedural clouds around the whole planet.");
+                ui.label(tr("Realtime: WASD flies, Q/E changes altitude, drag looks around."));
+            }
+        });
         section(ui, "Clouds", true, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for i in 0..s.layers.len() {
@@ -979,18 +1000,26 @@ impl App {
         });
 
         section(ui, "Camera", true, |ui| {
+            let planet_mode = s.planet.enabled;
+            let track_earth = s.planet.look_at_earth;
             let c = &mut s.camera;
             combo(ui, "Projection", &mut c.projection, Projection::ALL, Projection::label);
-            num(ui, &mut c.yaw, -180.0..=180.0, "Yaw, °", "You can also drag the preview with the mouse.");
-            num(ui, &mut c.pitch, -90.0..=90.0, "Pitch, °", "");
+            if !planet_mode || !track_earth {
+                num(ui, &mut c.yaw, -180.0..=180.0, "Yaw, °", "You can also drag the preview with the mouse.");
+                num(ui, &mut c.pitch, -90.0..=90.0, "Pitch, °", "");
+            }
             num(ui, &mut c.roll, -180.0..=180.0, "Roll, °", "");
             if c.projection == Projection::Perspective {
                 num(ui, &mut c.fov, 5.0..=130.0, "Field of view, °", "");
             }
-            num(ui, &mut c.alt, 2.0..=20000.0, "Camera altitude, m", "");
-            num(ui, &mut c.x, -60000.0..=60000.0, "Position X, m", "");
-            num(ui, &mut c.z, -60000.0..=60000.0, "Position Z, m", "More negative is farther from the cloud.");
-            if c.projection == Projection::Perspective {
+            if !planet_mode {
+                num(ui, &mut c.alt, 2.0..=20000.0, "Camera altitude, m", "");
+                num(ui, &mut c.x, -60000.0..=60000.0, "Position X, m", "");
+                num(ui, &mut c.z, -60000.0..=60000.0, "Position Z, m", "More negative is farther from the cloud.");
+            } else {
+                ui.label(tr("Position is set in Planetary / orbital view."));
+            }
+            if c.projection == Projection::Perspective && !planet_mode {
                 ui.checkbox(&mut c.dof, tr("Depth of field"));
                 if c.dof {
                     num(ui, &mut c.focus_distance, 1.0..=100000.0, "Focus distance, m", "Distance to the sharp plane.");
@@ -1123,7 +1152,11 @@ impl App {
                     }
                 }
                 if on {
-                    ui.add(egui::Slider::new(&mut self.speed, 5.0..=5000.0).logarithmic(true).max_decimals(0).text(tr("Flight speed, m/s")));
+                    if self.s.planet.enabled {
+                        ui.add(egui::Slider::new(&mut self.planet_speed, 0.01..=100000.0).logarithmic(true).max_decimals(3).text(tr("Flight speed, km/s")));
+                    } else {
+                        ui.add(egui::Slider::new(&mut self.speed, 5.0..=5000.0).logarithmic(true).max_decimals(0).text(tr("Flight speed, m/s")));
+                    }
                     ui.separator();
                     ui.checkbox(&mut self.autosave, tr("Autosave"));
                     return;
@@ -1421,6 +1454,9 @@ impl eframe::App for App {
                 let d = resp.drag_delta() * k;
                 c.yaw = (c.yaw - d.x + 180.0).rem_euclid(360.0) - 180.0;
                 c.pitch = (c.pitch + d.y).clamp(-90.0, 90.0);
+                if self.s.planet.enabled {
+                    self.s.planet.look_at_earth = false;
+                }
             }
         });
 

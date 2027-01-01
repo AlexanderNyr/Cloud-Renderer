@@ -281,5 +281,21 @@
   "Focus distance, m": "フォーカス距離、m",
   "Aperture / bokeh": "絞り / ボケ",
   "Bokeh blades (0 = circle)": "ボケの羽根（0 = 円）",
-  "Shape evolution / s": "形状の変化 / 秒"
+  "Shape evolution / s": "形状の変化 / 秒",
+  "Planetary / orbital view": "惑星 / 軌道ビュー",
+  "Planet scale (free flight around Earth)": "惑星スケール（地球の周りを自由に飛行）",
+  "Earth-centred kilometres; local voxel domains are not used.": "地球中心のキロメートル。ローカルボクセル領域は使いません。",
+  "Latitude, °": "緯度, °",
+  "Longitude, °": "経度, °",
+  "Altitude, km": "高度, km",
+  "Look at Earth": "地球を見る",
+  "Global cloud shell": "全球雲層",
+  "Cloud coverage": "雲量",
+  "Realtime: WASD flies, Q/E changes altitude, drag looks around.": "リアルタイム: WASDで飛行、Q/Eで高度、ドラッグで視点変更。",
+  "Position is set in Planetary / orbital view.": "位置は「惑星 / 軌道ビュー」で設定します。",
+  "Flight speed, km/s": "飛行速度, km/s",
+  "Geocentric latitude, north positive.": "地心緯度。北を正とします。",
+  "East positive; flight wraps at the date line.": "東を正とします。飛行は日付変更線をまたぎます。",
+  "Height above the spherical Earth reference surface.": "球形地球の基準面からの高さ。",
+  "Procedural clouds around the whole planet.": "惑星全体の手続き型雲。"
 }
