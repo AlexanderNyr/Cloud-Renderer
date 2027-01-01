@@ -460,11 +460,13 @@ impl Live {
     }
 
     fn depths(&self, p: Vec3) -> Vec3 {
-        self.grids.iter().map(|g| g.depths(p, self.sun)).sum()
+        // Only the first 8 grids are marched (see `pixel` and `live.wgsl`
+        // `F.count`), so their shadows must come from the same 8 grids.
+        self.grids.iter().take(8).map(|g| g.depths(p, self.sun)).sum()
     }
 
     fn moon_depth(&self, p: Vec3) -> f32 {
-        self.grids.iter().map(|g| g.moon_depth(p)).sum()
+        self.grids.iter().take(8).map(|g| g.moon_depth(p)).sum()
     }
 
     fn pixel(&self, sc: &Scene, v: &View, x: usize, y: usize) -> Vec4 {

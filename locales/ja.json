@@ -297,5 +297,11 @@
   "Geocentric latitude, north positive.": "地心緯度。北を正とします。",
   "East positive; flight wraps at the date line.": "東を正とします。飛行は日付変更線をまたぎます。",
   "Height above the spherical Earth reference surface.": "球形地球の基準面からの高さ。",
-  "Procedural clouds around the whole planet.": "惑星全体の手続き型雲。"
+  "Procedural clouds around the whole planet.": "惑星全体の手続き型雲。",
+  "Advances cloud shape and texture during video and realtime playback. Zero keeps them fixed.": "動画とリアルタイム再生中に雲の形状とテクスチャを進めます。ゼロは固定のままにします。",
+  "Linear radiance multiplier for the environment.": "環境の線形放射乗数。",
+  "Rotation of the panorama around the vertical axis.": "パノラマを垂直軸の周りに回転させます。",
+  "Distance to the sharp plane.": "ピント面までの距離。",
+  "Three to sixteen blades make a polygonal aperture.": "3枚から16枚のブレードで多角形の絞りを作ります。",
+  "Could not save: {}": "保存できませんでした: {}"
 }

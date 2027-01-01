@@ -16,7 +16,7 @@ that must not be retried.
 - **Owner language:** the project owner writes in **Russian**. Reply to the user in
   Russian in chat; keep code, comments, and commit messages in English.
 - **Two binaries:** `CloudRender` (GUI, `src/bin/gui.rs`) and `CloudRenderCli`
-  (headless, `src/bin/cli.rs`). Crate name `cloud_render`, package `cloud-renderer`.
+  (headless, `src/bin/cli.rs`). Crate and package name `cloud_render` (see `Cargo.toml`).
 - **First commands** (a fresh shell already sources `~/.profile`, which puts cargo on
   `PATH`; if not, export the vars below):
   ```bash
@@ -48,12 +48,12 @@ that must not be retried.
 | `src/shapes.rs` | Cloud shape primitives (billows, turrets, coverage, shear); curved non-repeating shapes and the periodic-layer exception are documented here. |
 | `src/rng.rs` | `Rng` (per-pixel PRNG). |
 | `src/i18n.rs` | Translations: English = key/fallback; `LANGS` order; `locales/*.json`. |
-| `src/bin/gui.rs` | `eframe` app (`App`, `Job`, `Movie`, `Developed`, `Flight`). 1255 lines. |
+| `src/bin/gui.rs` | `eframe` app (`App`, `Job`, `Movie`, `Developed`, `Flight`). 1657 lines. |
 | `src/bin/cli.rs` | Argument parser + `run()`; `--set path=value` via JSON pointer. |
 | `locales/*.json` | 9 translations: `zh-CN, ja, ru, es, de, pt, fr, ko` (+ English key inline). |
 | `assets/OPENH264-LICENSE.txt`, `assets/fonts/` | Shipped license + bundled fonts. |
 | `tests/cli.rs` | CLI integration tests (9). |
-| `.github/workflows/build.yml` | CI: checkout@v7, rust-cache v2, zigbuild Windows, copies OPENH264 license. |
+| `.github/workflows/build.yml` | CI: checkout@v7, rust-cache v2, native Windows MSVC build, copies OPENH264 license. |
 
 ---
 
@@ -112,7 +112,7 @@ Dependencies of note: `glam`, `rayon`, `serde`/`serde_json`, `image` 0.25
 
 ## 4. Testing (CI-equivalent, no real GPU)
 
-The repo has **≈100 tests** (library unit tests + an integration set + `tests/cli.rs`)
+The repo has **146 `#[test]` attributes** (145 active + 1 `#[ignore]` benchmark) (library unit tests + an integration set + `tests/cli.rs`)
 that must stay green. They run under **lavapipe** (software Vulkan) with the GPU forced
 on so the wgpu path is exercised:
 
@@ -190,8 +190,7 @@ Film  --post::develop()/develop_at()-->  Vec<Vec3>  --post::save()-->  png/jpg/t
 `Settings` is fully `Serialize`/`Deserialize` with `#[serde(default)]`, so a scene is a
 JSON document. `Settings::parse()` tolerates a BOM and runs `sanitize()`. The GUI
 **autosaves** the current `Settings` to the config dir; the CLI supports `--settings` (load)
-and `--dump` (save). **There is no explicit Save/Load *dialog* in the GUI yet** — the
-format and round-trip already exist (see §11).
+and `--dump` (save). The GUI has explicit **Load project… / Save project / Save project as…** dialogs (see §11).
 
 ---
 
@@ -294,7 +293,7 @@ Two deliverable zips (top folder `cloud-renderer/` for the source zip):
 - `demo.mp4` — a sample clip (e.g. cumulus 640×360, 120 frames).
 
 CI (`.github/workflows/build.yml`): **`actions/checkout@v7`** (v4 FAILS on this SHA-256
-repo), `Swatinem/rust-cache@v2`, `upload-artifact@v7`, `cargo zigbuild` for Windows, and
+repo), `Swatinem/rust-cache@v2`, `upload-artifact@v7`, native `cargo build` for Windows, and
 a step that copies `assets/OPENH264-LICENSE.txt` next to the binaries.
 
 ---

@@ -111,7 +111,7 @@ fn run() -> Result<(), String> {
             "--orbit" => sets.push(format!("animation.orbit={v}")),
             "--sun-move" => sets.push(format!("animation.sun_move={v}")),
             "--wind" => sets.push(format!("animation.drift={v}")),
-            "--method" => sets.push(format!("animation.fast={}", match v.as_str() {
+            "--method" => sets.push(format!("animation.fast={}", match v.to_lowercase().as_str() {
                 "fast" => true,
                 "exact" => false,
                 _ => return Err(bad(String::new())),
@@ -136,6 +136,18 @@ fn run() -> Result<(), String> {
         return make_video(&s, Path::new(&f));
     }
     let q = &s.quality;
+    // A single frame is held in RAM as Px (28 bytes) plus several full-size
+    // copies for the snapshot and denoising. Refuse absurd areas up front
+    // instead of dying in the allocator after building the clouds.
+    if (q.width as u64) * (q.height as u64) > 100_000_000 {
+        return Err(format!(
+            "frame {}x{} is too large ({} megapixels, limit 100)",
+            q.width,
+            q.height,
+            (q.width as u64 * q.height as u64) / 1_000_000
+        )
+        .into());
+    }
     // Better now than after hours of rendering.
     post::check_path(Path::new(&out))?;
     rayon::ThreadPoolBuilder::new().num_threads(q.threads as usize).build_global().map_err(|e| e.to_string())?;
@@ -149,7 +161,8 @@ fn run() -> Result<(), String> {
     eprintln!(
         "Built in {:.1} s, memory {:.0} MB",
         t0.elapsed().as_secs_f32(),
-        sc.vols.iter().map(|v| v.memory_mb()).sum::<f32>()
+        // Sum over an empty iterator is -0.0 in std, which would print "-0".
+        sc.vols.iter().map(|v| v.memory_mb()).sum::<f32>().max(0.0)
     );
     let film = Film::new(q.width as usize, q.height as usize);
     let t1 = Instant::now();

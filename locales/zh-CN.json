@@ -297,5 +297,11 @@
   "Geocentric latitude, north positive.": "地心纬度，北为正。",
   "East positive; flight wraps at the date line.": "东为正；飞行会跨过日期变更线。",
   "Height above the spherical Earth reference surface.": "球形地球参考面之上的高度。",
-  "Procedural clouds around the whole planet.": "整个行星上的程序化云。"
+  "Procedural clouds around the whole planet.": "整个行星上的程序化云。",
+  "Advances cloud shape and texture during video and realtime playback. Zero keeps them fixed.": "在视频和实时播放期间推进云朵形状和纹理。零表示保持静止。",
+  "Linear radiance multiplier for the environment.": "环境的线性辐射乘数。",
+  "Rotation of the panorama around the vertical axis.": "全景图绕垂直轴旋转。",
+  "Distance to the sharp plane.": "到清晰平面的距离。",
+  "Three to sixteen blades make a polygonal aperture.": "三到十六个叶片形成多边形光圈。",
+  "Could not save: {}": "无法保存：{}"
 }

@@ -117,6 +117,40 @@ impl Atmosphere {
         Self::with_steps_impl(c, s, cloud_alt_km, 64, None, None, 1.0, Some(earth))
     }
 
+    /// Lightweight atmosphere for the analytical planet renderer, which does
+    /// not sample the local LUTs at all (see `planet.rs`). Building the full
+    /// tables here would waste seconds per scene (and per video frame when
+    /// automatic astronomy advances the sky). Lookups on empty tables return
+    /// zero instead of panicking, so accidental use stays safe.
+    pub(crate) fn empty_for_planet(c: &Cfg, s: &SunCfg) -> Self {
+        let el = s.elevation.to_radians();
+        let az = s.azimuth.to_radians();
+        let sun_dir = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos());
+        let sun_r = (s.angular_diameter * 0.5).max(0.02).to_radians();
+        Atmosphere {
+            ray: Vec3::new(5.802e-3, 13.558e-3, 33.1e-3) * c.rayleigh,
+            mie_s: 3.996e-3 * c.haze,
+            mie_e: 4.44e-3 * c.haze,
+            ozone: Vec3::new(0.650e-3, 1.881e-3, 0.085e-3) * c.ozone,
+            mie_h: c.haze_height.max(0.05),
+            mie_g: c.haze_g.clamp(0.0, 0.98),
+            sun_dir,
+            sun_e: Vec3::from(s.color) * s.intensity * 10.0,
+            sun_cos: sun_r.cos(),
+            sun_visibility: 1.0,
+            sun_r,
+            ground: Vec3::from(c.ground_albedo),
+            ms_gain: c.multi_scatter,
+            trans: vec![],
+            ms: vec![],
+            moon_ms: vec![],
+            moon_r: 0.0,
+            env: vec![],
+            radius_km: RG,
+            earth: None,
+        }
+    }
+
     /// `steps` sets the accuracy of the sky. An atmosphere with the same settings and another sun saves time.
     fn with_steps(
         c: &Cfg,
@@ -255,6 +289,9 @@ impl Atmosphere {
     /// Transmittance from a point to a directional source, including the
     /// planet's shadow. The table is indexed by the source's zenith cosine.
     pub(crate) fn light_t(&self, h: f32, mu: f32, angular_radius: f32) -> Vec3 {
+        if self.trans.is_empty() {
+            return Vec3::ZERO;
+        }
         let h = (h as f64).clamp(0.0, TOP);
         let mh = horizon_at(h, self.radius_km);
         let r = angular_radius.max(0.0001) as f64;
@@ -279,6 +316,9 @@ impl Atmosphere {
         light.irradiance * self.light_t(alt * 1e-3, light.direction.y, light.angular_radius)
     }
     fn ms_at(&self, h: f32, mu: f32) -> Vec3 {
+        if self.ms.is_empty() {
+            return Vec3::ZERO;
+        }
         bilinear(&self.ms, MS, MS, (mu * 0.5 + 0.5) * (MS - 1) as f32, h / TOP as f32 * MS as f32 - 0.5)
             * self.ms_gain
     }
@@ -581,6 +621,9 @@ impl Atmosphere {
     }
     /// Precomputed sky at cloud altitude, used to light secondary rays.
     pub fn env(&self, d: Vec3) -> Vec3 {
+        if self.env.is_empty() {
+            return Vec3::ZERO;
+        }
         let v = d.y.clamp(-1.0, 1.0).asin() / (PI * 0.5);
         let y = (v.signum() * v.abs().sqrt() * 0.5 + 0.5) * (EH - 1) as f32;
         let x = d.x.atan2(d.z) / (2.0 * PI) * EW as f32 - 0.5;

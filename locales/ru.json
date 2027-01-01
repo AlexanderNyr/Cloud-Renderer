@@ -297,5 +297,11 @@
   "Geocentric latitude, north positive.": "Геоцентрическая широта; север положительный.",
   "East positive; flight wraps at the date line.": "Восток положительный; полёт переходит через линию перемены дат.",
   "Height above the spherical Earth reference surface.": "Высота над сферической эталонной поверхностью Земли.",
-  "Procedural clouds around the whole planet.": "Процедурные облака по всей планете."
+  "Procedural clouds around the whole planet.": "Процедурные облака по всей планете.",
+  "Advances cloud shape and texture during video and realtime playback. Zero keeps them fixed.": "Продвигает форму и текстуру облаков во время видео и realtime воспроизведения. Ноль оставляет их неподвижными.",
+  "Linear radiance multiplier for the environment.": "Линейный множитель яркости для окружения.",
+  "Rotation of the panorama around the vertical axis.": "Поворот панорамы вокруг вертикальной оси.",
+  "Distance to the sharp plane.": "Дистанция до плоскости резкости.",
+  "Three to sixteen blades make a polygonal aperture.": "От трёх до шестнадцати лепестков делают многоугольную диафрагму.",
+  "Could not save: {}": "Не удалось сохранить: {}"
 }

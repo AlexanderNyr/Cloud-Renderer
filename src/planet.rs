@@ -6,7 +6,6 @@
 //! be squeezed into the local 500 km cloud domain.
 use crate::earth::EarthFrame;
 use crate::render::{Film, Progress, Scene};
-use crate::rng::Rng;
 use crate::settings::{Projection, Settings};
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
@@ -179,14 +178,29 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Integer lattice hash shared bit-for-bit with `planet.wgsl`.
+///
+/// The previous `sin(dot(...)) * 43758.5453` hash depended on each
+/// implementation's `sin` argument reduction for large inputs, so the CPU
+/// and GPU planet renders used different noise and star fields. Integer
+/// wrapping arithmetic is identical on both sides (see `noise.rs`).
+fn hash3_u(x: u32, y: u32, z: u32) -> f32 {
+    let mut h = x
+        .wrapping_mul(0x8DA6_B343)
+        ^ y.wrapping_mul(0xD816_3841)
+        ^ z.wrapping_mul(0xCB1A_B31F);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7FEB_352D);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    ((h >> 8) as f32) * (1.0 / 16777216.0)
+}
+
 fn hash3(p: Vec3) -> f32 {
-    let q = p * Vec3::new(127.1, 311.7, 74.7);
-    let h = (q.x + q.y * 1.7 + q.z * 2.3).sin() * 43758.5453;
-    h - h.floor()
+    hash3_u(p.x as i32 as u32, p.y as i32 as u32, p.z as i32 as u32)
 }
 
 fn hash2(p: Vec2) -> f32 {
-    hash3(Vec3::new(p.x, p.y, 19.19))
+    hash3_u(p.x as i32 as u32, p.y as i32 as u32, 19)
 }
 
 fn value_noise(p: Vec3) -> f32 {
@@ -397,17 +411,26 @@ pub fn trace(view: &View, d: Vec3) -> (Vec3, f32) {
 }
 
 /// One CPU frame.  `pass` supplies sub-pixel jitter for accumulation.
+/// The jitter uses the same integer hash as `planet.wgsl`, so CPU and GPU
+/// passes sample identical sub-pixel positions.
 pub fn cpu_frame(sc: &Scene, pass: u32) -> Vec<Vec4> {
     let view = View::new(sc);
     let (w, h) = (sc.s.quality.width as usize, sc.s.quality.height as usize);
-    let seed = sc.s.quality.seed as u64;
+    let seed = sc.s.quality.seed;
     (0..w * h)
         .into_par_iter()
         .map(|i| {
             let x = i % w;
             let y = i / w;
-            let mut rng = Rng::new((i + 1) as u64, (seed << 32) ^ pass as u64);
-            let (jx, jy) = if pass == 0 { (0.5, 0.5) } else { (rng.f(), rng.f()) };
+            let gid = i as u32;
+            let (jx, jy) = if pass == 0 {
+                (0.5, 0.5)
+            } else {
+                (
+                    hash3_u(gid, seed, pass),
+                    hash3_u(gid.wrapping_add(17), seed, pass.wrapping_add(9)),
+                )
+            };
             let Some(d) = ray(&view, &sc.s, x as f32 + jx, y as f32 + jy) else {
                 return Vec4::ZERO;
             };
@@ -442,6 +465,20 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
             match result {
                 Ok(frame) => {
                     *p.gpu_name.lock().unwrap() = crate::gpu::planet_card_name(sc);
+                    // A transient "starting" fallback must not stay as a
+                    // permanent error once the GPU actually contributes.
+                    *p.gpu_error.lock().unwrap() = None;
+                    let compiled = crate::gpu::planet_compiled_in(sc);
+                    if compiled > 0.0 {
+                        *p.gpu_compiled.lock().unwrap() = compiled;
+                    }
+                    {
+                        let mut joined = p.gpu_joined.lock().unwrap();
+                        if joined.0 == 0.0 {
+                            joined.0 = start.elapsed().as_secs_f32().max(1e-3);
+                        }
+                        joined.1 = (start.elapsed().as_secs_f32() - joined.0).max(0.0);
+                    }
                     p.gpu_samples.fetch_add((film.w * film.h) as u64, Ordering::Relaxed);
                     frame
                 }
@@ -449,7 +486,13 @@ pub fn render(sc: &Scene, film: &Film, p: &Progress, target: u32) {
                     if p.cancel.load(Ordering::Relaxed) || p.discard.load(Ordering::Relaxed) {
                         break;
                     }
-                    *p.gpu_error.lock().unwrap() = Some(e);
+                    // In Both mode a not-yet-ready driver is not a failure:
+                    // the CPU simply renders this pass.
+                    let transient =
+                        q.device == crate::settings::Device::Both && e == "the graphics driver is starting";
+                    if !transient {
+                        *p.gpu_error.lock().unwrap() = Some(e);
+                    }
                     cpu_used = true;
                     cpu_frame(sc, pass)
                 }
@@ -640,5 +683,20 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         let t = Settings::parse(&text).unwrap();
         assert_eq!(t.planet, s.planet);
+    }
+
+    #[test]
+    fn integer_hash_is_deterministic_and_in_range() {
+        for (x, y, z) in [(0, 0, 0), (1, 2, 3), (-5, 10, -7), (123456, 789, 42)] {
+            let a = hash3_u(x as u32, y as u32, z as u32);
+            let b = hash3_u(x as u32, y as u32, z as u32);
+            assert_eq!(a, b);
+            assert!((0.0..1.0).contains(&a), "{a}");
+        }
+        for i in 0..50 {
+            let p = Vec3::new(i as f32 * 0.37 - 5.0, i as f32 * 0.11, i as f32 * 0.53 - 3.0);
+            let v = value_noise(p);
+            assert!((0.0..=1.0).contains(&v), "{v}");
+        }
     }
 }

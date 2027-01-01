@@ -63,6 +63,14 @@ pub fn check(s: &Settings, path: &Path) -> Result<(), String> {
     if w.min(h) < 16 || w.max(h) > 3840 || w.min(h) > 2160 {
         return Err(format!("the frame size of a video must be from 16x16 to 3840x2160, not {w}x{h}"));
     }
+    // The MP4 duration is stored as u32 ticks (512 per frame). More than
+    // 8,000,000 frames would overflow it, so refuse such videos up front.
+    if s.frames() > 8_000_000 {
+        return Err(format!(
+            "the video is too long: {} frames (limit 8000000)",
+            s.frames()
+        ));
+    }
     Ok(())
 }
 
@@ -331,7 +339,13 @@ impl Mp4 {
         }
         // Ticks per frame; the duration is in ticks everywhere.
         let tick = 512;
-        let (scale, len) = (self.fps * tick, n * tick);
+        let scale = self
+            .fps
+            .checked_mul(tick)
+            .ok_or("video timescale overflow")?;
+        let len = n
+            .checked_mul(tick)
+            .ok_or("video duration overflow: too many frames")?;
         let unit = be(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]);
         let mut avcc = vec![1, self.sps[1], self.sps[2], self.sps[3], 0xff, 0xe1];
         avcc.extend((self.sps.len() as u16).to_be_bytes());
@@ -551,5 +565,14 @@ mod tests {
         }
         s.quality.width = 7680;
         assert!(check(&s, Path::new("a.mp4")).unwrap_err().contains("3840x2160"));
+    }
+
+    #[test]
+    fn too_many_frames_are_refused() {
+        let mut s = tiny(true);
+        s.animation.seconds = 36_000.0;
+        s.animation.fps = 240;
+        assert!(s.frames() > 8_000_000);
+        assert!(check(&s, Path::new("a.mp4")).is_err());
     }
 }

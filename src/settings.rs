@@ -591,6 +591,19 @@ impl Settings {
         fn rgb(c: &mut [f32; 3], hi: f32) {
             c.iter_mut().for_each(|v| lim(v, 0.0, hi));
         }
+        fn trunc_str(s: &mut String, max_bytes: usize) {
+            if s.len() > max_bytes {
+                let mut n = max_bytes;
+                while n > 0 && !s.is_char_boundary(n) {
+                    n -= 1;
+                }
+                s.truncate(n);
+            }
+        }
+        // Bound the number of layers: each layer bakes its own voxel volume,
+        // so an unbounded list from a hand-edited JSON can exhaust memory.
+        // 16 is twice the realtime limit (8) and four times the GUI limit (4).
+        self.layers.truncate(16);
         for l in &mut self.layers {
             lim(&mut l.base_alt, 0.0, 50_000.0);
             lim(&mut l.height, 20.0, 50_000.0);
@@ -651,9 +664,7 @@ impl Settings {
         let e = &mut self.environment;
         lim(&mut e.strength, 0.0, 1e6);
         lim(&mut e.rotation, -3600.0, 3600.0);
-        if e.path.len() > 4096 {
-            e.path.truncate(4096);
-        }
+        trunc_str(&mut e.path, 4096);
         let c = &mut self.camera;
         lim(&mut c.x, -1e6, 1e6);
         lim(&mut c.alt, 1.0, 90_000.0);
@@ -675,6 +686,9 @@ impl Settings {
         q.height = q.height.clamp(1, 32768);
         q.spp = q.spp.clamp(1, 1 << 24);
         q.max_bounces = q.max_bounces.clamp(1, 1_000_000);
+        q.exact_orders = q.exact_orders.clamp(0, 1000);
+        q.diffuse_order = q.diffuse_order.clamp(0, 1000);
+        trunc_str(&mut q.gpu, 256);
         lim(&mut q.noise_threshold, 0.0, 100.0);
         lim(&mut q.clamp, 0.0, 1e6);
         lim(&mut q.max_distance_km, 1.0, 2000.0);
@@ -1029,5 +1043,22 @@ mod tests {
     #[test]
     fn quality_presets_go_up() {
         assert!(QUALITY_PRESETS.windows(2).all(|w| w[0].1 < w[1].1 && w[0].2 < w[1].2 && w[0].3 < w[1].3));
+    }
+
+    #[test]
+    fn sanitize_bounds_layers_orders_and_gpu_name() {
+        let mut s = Settings::default();
+        s.layers = (0..40).map(|_| CloudLayer::default()).collect();
+        s.quality.exact_orders = u32::MAX;
+        s.quality.diffuse_order = u32::MAX;
+        // Multibyte name longer than the byte limit: truncation must back
+        // off to a char boundary instead of panicking like String::truncate.
+        s.quality.gpu = "€".repeat(200);
+        s.sanitize();
+        assert_eq!(s.layers.len(), 16);
+        assert_eq!(s.quality.exact_orders, 1000);
+        assert_eq!(s.quality.diffuse_order, 1000);
+        assert!(s.quality.gpu.len() <= 256);
+        assert!(s.quality.gpu.is_char_boundary(s.quality.gpu.len()));
     }
 }

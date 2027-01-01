@@ -12,5 +12,13 @@ Rows run north to south. The renderer performs bilinear interpolation with
 wrapping in longitude. This is the full 5-arc-minute GeographicLib grid, not
 the former coarse one-degree approximation.
 
+Note on how the grid is used at runtime: `geoid_height()` in src/earth.rs
+does the exact bilinear lookup above. The local renderer itself
+(`EarthFrame::surface_y`, shared by CPU and WGSL) uses a local quadratic
+fit `GeoidPolynomial` to the undulation around the observer (9 probes at
++/-100 km), which is smooth on cloud-scene scales and gives identical
+heights, normals and ray intersections on CPU and GPU without uploading
+the 18.67 MB grid to the GPU.
+
 GeographicLib height relationships: h = N + H and H = h - N, where h is
 ellipsoidal height, H is orthometric height and N is geoid undulation.

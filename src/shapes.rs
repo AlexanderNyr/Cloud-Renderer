@@ -384,10 +384,20 @@ impl Shape {
         let v = self.f.fbm(q + Vec3::Y * 777.0, l.width * 0.55, 3, 4);
         let q = q + Vec3::new(u, 0.15 * v, v) * l.width * 0.30;
         // Fibers along the axis closest to the wind (the noise lattice is periodic and cannot be rotated).
-        let along_x = self.wind.x.abs() > self.wind.z.abs();
-        let s = |a: f32, b: f32| if along_x { Vec3::new(a, b * 1.6, b) } else { Vec3::new(b, b * 1.6, a) } * l.width;
-        let f1 = 1.0 - self.f.fbm_aniso(q, s(0.9, 0.13), 5, 0.58, 20).abs() * 2.2;
-        let f2 = self.f.fbm_aniso(q, s(0.35, 0.05), 4, 0.6, 21) * 0.5 + 0.5;
+        // Blend the two axis-aligned variants around 45 degrees instead of
+        // snapping by 90 degrees when the wind crosses the diagonal.
+        let (ax, az) = (self.wind.x.abs(), self.wind.z.abs());
+        let denom = ax + az;
+        let tx = if denom > 1e-6 { ax / denom } else { 0.5 };
+        let blend = smoothstep(0.3, 0.7, tx);
+        let sx = |a: f32, b: f32| Vec3::new(a, b * 1.6, b) * l.width;
+        let sz = |a: f32, b: f32| Vec3::new(b, b * 1.6, a) * l.width;
+        let f1x = 1.0 - self.f.fbm_aniso(q, sx(0.9, 0.13), 5, 0.58, 20).abs() * 2.2;
+        let f1z = 1.0 - self.f.fbm_aniso(q, sz(0.9, 0.13), 5, 0.58, 20).abs() * 2.2;
+        let f1 = lerp(f1z, f1x, blend);
+        let f2x = self.f.fbm_aniso(q, sx(0.35, 0.05), 4, 0.6, 21) * 0.5 + 0.5;
+        let f2z = self.f.fbm_aniso(q, sz(0.35, 0.05), 4, 0.6, 21) * 0.5 + 0.5;
+        let f2 = lerp(f2z, f2x, blend);
         let prof = smoothstep(0.0, 0.35, t) * smoothstep(1.0, 0.75, t);
         let fib = (f1.max(0.0).powi(3) * (0.35 + 0.9 * f2)).min(1.0);
         (mask * (fib * 0.85 + 0.12 * f2) * prof).clamp(0.0, 1.0)

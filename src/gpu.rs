@@ -67,25 +67,35 @@ pub enum State {
     Failed(String),
 }
 
-static STATES: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
-static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+static STATES: Mutex<Option<HashMap<(String, bool), State>>> = Mutex::new(None);
+static NAMES: Mutex<Option<(bool, &'static [String])>> = Mutex::new(None);
+
+fn software_gpu() -> bool {
+    std::env::var_os("CLOUD_RENDER_SOFTWARE_GPU").is_some()
+}
 
 /// The GPU whose name contains `want` (an empty string picks the fastest one). Drivers may need seconds
 /// to compile the shader, so the first call only starts the work in the background.
+///
+/// The cache key includes whether software (CPU) adapters are allowed: a
+/// `Failed` result obtained while software adapters were filtered out must
+/// not poison later calls after the flag is set (as tests do), and vice versa.
 pub fn get(want: &str) -> State {
+    let soft = software_gpu();
+    let key = (want.to_string(), soft);
     let mut g = STATES.lock().unwrap();
     let m = g.get_or_insert_default();
-    if let Some(s) = m.get(want) {
+    if let Some(s) = m.get(&key) {
         return s.clone();
     }
-    m.insert(want.into(), State::Starting);
-    let want = want.to_string();
+    m.insert(key.clone(), State::Starting);
+    let want_owned = want.to_string();
     std::thread::spawn(move || {
         // Otherwise the driver gets only what the render threads leave of the processor.
         raise_priority();
-        let r = std::panic::catch_unwind(|| open(&want)).unwrap_or(Err("the graphics driver failed".into()));
+        let r = std::panic::catch_unwind(|| open(&want_owned)).unwrap_or(Err("the graphics driver failed".into()));
         let s = r.map_or_else(State::Failed, |g| State::Ready(Arc::new(g)));
-        STATES.lock().unwrap().get_or_insert_default().insert(want, s);
+        STATES.lock().unwrap().get_or_insert_default().insert(key, s);
     });
     State::Starting
 }
@@ -93,7 +103,7 @@ pub fn get(want: &str) -> State {
 /// After a device failure the next render opens the GPU again.
 pub fn forget(want: &str) {
     if let Some(m) = STATES.lock().unwrap().as_mut() {
-        m.remove(want);
+        m.retain(|(name, _), _| name != want);
     }
 }
 
@@ -103,7 +113,7 @@ fn adapters() -> Vec<wgpu::Adapter> {
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     // A software "GPU" would only compete with our own CPU threads; it is useful for tests.
-    let soft = std::env::var_os("CLOUD_RENDER_SOFTWARE_GPU").is_some();
+    let soft = software_gpu();
     let mut v = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     v.retain(|a| soft || a.get_info().device_type != wgpu::DeviceType::Cpu);
     v.sort_by_key(|a| match a.get_info().device_type {
@@ -117,13 +127,24 @@ fn adapters() -> Vec<wgpu::Adapter> {
 
 /// Names of all usable GPUs, the fastest first.
 pub fn names() -> &'static [String] {
-    NAMES.get_or_init(|| {
-        std::panic::catch_unwind(|| adapters().iter().map(|a| a.get_info().name).collect()).unwrap_or_default()
-    })
+    let soft = software_gpu();
+    let mut slot = NAMES.lock().unwrap();
+    if let Some((cached_soft, list)) = &*slot {
+        if *cached_soft == soft {
+            return list;
+        }
+    }
+    let list: Vec<String> =
+        std::panic::catch_unwind(|| adapters().iter().map(|a| a.get_info().name).collect()).unwrap_or_default();
+    // Leak the (tiny) list so the `&'static` signature is preserved even when
+    // the software-adapter flag changes after the first call (tests do this).
+    let leaked: &'static [String] = Box::leak(list.into_boxed_slice());
+    *slot = Some((soft, leaked));
+    leaked
 }
 /// The same, but `None` while `names` has not been called yet.
 pub fn known_names() -> Option<&'static [String]> {
-    NAMES.get().map(|v| v.as_slice())
+    NAMES.lock().unwrap().as_ref().map(|(_, list)| *list)
 }
 
 fn open(want: &str) -> Result<Gpu, String> {
@@ -545,6 +566,13 @@ pub(crate) fn planet_card_name(sc: &Scene) -> String {
     match get(&sc.s.quality.gpu) {
         State::Ready(g) => g.name.clone(),
         _ => "GPU".into(),
+    }
+}
+
+pub(crate) fn planet_compiled_in(sc: &Scene) -> f32 {
+    match get(&sc.s.quality.gpu) {
+        State::Ready(g) => g.compiled_in,
+        _ => 0.0,
     }
 }
 
@@ -1179,6 +1207,10 @@ mod tests {
     fn scene() -> Scene {
         let mut s = crate::settings::Settings::default();
         (s.quality.width, s.quality.height, s.quality.voxel_scale) = (40, 24, 0.12);
+        // This helper only inspects packed GPU data; it must not start the
+        // asynchronous GPU device (which would cache a Failed state before
+        // tests enable software adapters).
+        s.quality.device = crate::settings::Device::Cpu;
         Scene::build(&s, &mut Default::default(), &Default::default()).unwrap()
     }
 

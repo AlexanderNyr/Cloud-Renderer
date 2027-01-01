@@ -7,6 +7,7 @@ use crate::settings::CloudLayer;
 use crate::shapes::{Prim, Shape};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const B: usize = 8;
@@ -81,9 +82,11 @@ impl Volume {
         let voxel = brick / B as f32;
         let total = dims.x as usize * dims.y as usize * dims.z as usize;
 
-        let mut bins: Vec<Vec<u32>> = vec![];
+        // Sparse candidate lists: only bricks touched by a primitive get an
+        // entry. A dense Vec<Vec<u32>> would cost 24 bytes per brick even
+        // for empty bricks (over a gigabyte at the MAX_BRICKS limit).
+        let mut bins: HashMap<u32, Vec<u32>> = HashMap::new();
         if shape.uses_prims() {
-            bins = vec![vec![]; total];
             for (i, p) in shape.prims.iter().enumerate() {
                 let (center, radius) = shape.bin_prim(*p);
                 // Binning uses the warped primitive, while the candidate list
@@ -108,7 +111,8 @@ impl Volume {
                             let near = world_p.c.clamp(a, a + brick);
                             let v = ((near - world_p.c).abs() - m).max(Vec3::ZERO) / world_p.r;
                             if v.length_squared() <= 1.0 {
-                                push_bin(&mut bins[((c.y * dims.z + c.z) * dims.x + c.x) as usize], i as u32);
+                                let idx = ((c.y * dims.z + c.z) * dims.x + c.x) as u32;
+                                push_bin(bins.entry(idx).or_default(), i as u32);
                             }
                         }
                     }
@@ -135,12 +139,12 @@ impl Volume {
                     let base = shape.origin + i3.as_vec3() * brick;
                     let mut cand: Vec<Prim> = vec![];
                     if shape.uses_prims() {
-                        if bins[i].is_empty() {
+                        let Some(bin) = bins.get(&(i as u32)) else {
                             return None;
-                        }
+                        };
                         let mid = base + brick * 0.5;
                         let shape_mid = shape.to_shape(mid);
-                        for &b in &bins[i] {
+                        for &b in bin {
                             let mut p = shape.prims[b as usize];
                             if shape.repeat {
                                 // Nearest periodic copy in the original shape frame.

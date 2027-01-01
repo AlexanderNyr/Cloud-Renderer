@@ -9,9 +9,19 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 /// Writes a project in the same JSON format accepted by `--settings`.
+/// The write is atomic (temporary file + rename in the same folder), so a
+/// power cut cannot leave a half-written project behind.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stem = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{stem}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })?;
+    Ok(())
 }
 
 /// A bounded undo/redo history. `record_coalesced` is useful for sliders and camera drags:

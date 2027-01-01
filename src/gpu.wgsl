@@ -881,7 +881,11 @@ fn stage(n: u32) -> u32 {
 }
 fn continue_with(h: Hit) {
     if h.t < 0.0 {
-        s.l += s.beta * env_at(s.o, s.d);
+        // With a transparent background the sky must not bleed into the
+        // premultiplied colour (same rule as render.rs).
+        if P.transparent_bg == 0u {
+            s.l += s.beta * env_at(s.o, s.d);
+        }
         finish(1.0);
         return;
     }

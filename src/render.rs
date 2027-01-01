@@ -191,7 +191,9 @@ impl Scene {
             let earth = EarthFrame::new(s.sky.latitude, s.sky.longitude, s.sky.earth_model);
             let atm = match &cache.planet_air {
                 Some((a, b, k, air)) if a == &s.atmosphere && b == &s.sun && k == &s.sky => air.clone(),
-                _ => Arc::new(Atmosphere::new(&s.atmosphere, &s.sun, 0.0)),
+                // The analytical planet tracer never samples the local LUTs,
+                // so do not spend seconds building them here.
+                _ => Arc::new(Atmosphere::empty_for_planet(&s.atmosphere, &s.sun)),
             };
             cache.planet_air = Some((s.atmosphere.clone(), s.sun.clone(), s.sky.clone(), atm.clone()));
             return Some(Scene {
@@ -721,7 +723,10 @@ impl Scene {
                 (o, d) = (p, nd);
                 let c = self.collide(o, d, self.max_dist, 0, rng);
                 if c.is_none() {
-                    return (l + beta * self.env_at(o, d), 1.0);
+                    // With a transparent background the sky behind the
+                    // clouds must not bleed into the premultiplied colour.
+                    let sky = if q.transparent { Vec3::ZERO } else { beta * self.env_at(o, d) };
+                    return (l + sky, 1.0);
                 }
                 c
             }
@@ -805,11 +810,15 @@ impl Scene {
                         beta *= w;
                         (o, d) = (p, nd);
                         cur = self.collide(o, d, self.max_dist, kn, rng);
-                        if cur.is_none() {
+                        if cur.is_none() && !q.transparent {
                             l += beta * self.env_at(o, d);
                         }
                     }
-                    _ => l += beta * self.env_at(o, d),
+                    _ => {
+                        if !q.transparent {
+                            l += beta * self.env_at(o, d);
+                        }
+                    }
                 }
             }
         }
@@ -1021,7 +1030,12 @@ fn gpu_loop(
         let g = loop {
             match gpu::get(&q.gpu) {
                 gpu::State::Ready(g) => break g,
-                gpu::State::Failed(e) => return Err(e),
+                gpu::State::Failed(e) => {
+                    // Do not keep a failed device cached forever: the next
+                    // render must be able to retry opening the GPU.
+                    gpu::forget(&q.gpu);
+                    return Err(e);
+                }
                 gpu::State::Starting if stop() || queue.is_empty() => return Ok(()),
                 gpu::State::Starting => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
@@ -1686,5 +1700,38 @@ mod tests {
             // With both devices a short render may end before the driver answers.
             assert!(e.is_some() || device == Device::Both);
         }
+    }
+
+    #[test]
+    fn transparent_hdri_background_does_not_bleed_into_cloud_colour() {
+        let mut s = small(Settings { layers: vec![], ..Default::default() }, Device::Cpu);
+        s.layers = vec![CloudLayer::of(CloudKind::Cumulus)];
+        s.quality.transparent = true;
+        s.quality.clamp = 0.0;
+        s.environment.enabled = true;
+        s.environment.background = true;
+        s.environment.lighting = false;
+        let mut with_map = Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap();
+        with_map.environment = Some(Arc::new(EnvironmentMap::constant(Vec3::splat(5.0))));
+        let mut without_map = Scene::build(&s, &mut Cache::default(), &Progress::default()).unwrap();
+        without_map.environment = None;
+        let mut hits = 0;
+        for y in [6.0, 12.0, 18.0] {
+            for x in [10.0, 20.0, 30.0] {
+                let trace = |scene: &Scene| {
+                    let mut rng = Rng::new(11, 12);
+                    scene.trace(x, y, &mut rng)
+                };
+                let (bright, a1) = trace(&with_map);
+                let (dark, a2) = trace(&without_map);
+                assert_eq!(a1, a2, "alpha changed with HDRI background at {x},{y}");
+                assert!(
+                    (bright - dark).length() < 1e-4,
+                    "HDRI background bled into transparent colour at {x},{y}: {bright} vs {dark}"
+                );
+                hits += (a1 > 0.0) as u32;
+            }
+        }
+        assert!(hits > 0, "test pixels missed the cloud entirely");
     }
 }

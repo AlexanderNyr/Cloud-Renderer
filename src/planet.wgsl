@@ -22,12 +22,20 @@ struct Params {
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
+// Integer lattice hash, bit-identical to planet.rs hash3_u. The previous
+// sin-based hash depended on each driver's sin argument reduction.
+fn hash3_u(x: u32, y: u32, z: u32) -> f32 {
+    var h = (x * 0x8DA6B343u) ^ (y * 0xD8163841u) ^ (z * 0xCB1AB31Fu);
+    h = (h ^ (h >> 16u)) * 0x7FEB352Du;
+    h = (h ^ (h >> 15u)) * 0x846CA68Bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
 fn hash3(p: vec3<f32>) -> f32 {
-    let q = p * vec3<f32>(127.1, 311.7, 74.7);
-    return fract(sin(dot(q, vec3<f32>(1.0, 1.7, 2.3))) * 43758.5453);
+    return hash3_u(bitcast<u32>(i32(p.x)), bitcast<u32>(i32(p.y)), bitcast<u32>(i32(p.z)));
 }
 fn hash2(p: vec2<f32>) -> f32 {
-    return hash3(vec3<f32>(p.x, p.y, 19.19));
+    return hash3_u(bitcast<u32>(i32(p.x)), bitcast<u32>(i32(p.y)), 19u);
 }
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / max(b - a, 0.000001), 0.0, 1.0);
@@ -106,7 +114,7 @@ fn surface_color(point: vec3<f32>) -> vec3<f32> {
     color = color + vec3<f32>(1.0, 0.55, 0.18) * lights;
     if ((p.flags.x & 1u) != 0u) {
         let cloud = cloud_density(n);
-        let cloud_light = p.sun_color.xyz * (max(ndl, 0.0) * 1.5 + 0.05) + vec3<f32>(0.025);
+        let cloud_light = p.sun_color.xyz * (max(ndl, 0.0) * 1.5 + 0.05) + vec3<f32>(0.02);
         color = color * (1.0 - cloud * 0.92) + cloud_light * cloud * 0.92;
     }
     return color;
@@ -230,8 +238,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var jx = 0.5;
     var jy = 0.5;
     if (p.view.w != 0u) {
-        jx = hash3(vec3<f32>(f32(gid), f32(p.view.z), f32(p.view.w)));
-        jy = hash3(vec3<f32>(f32(gid) + 17.0, f32(p.view.z), f32(p.view.w) + 9.0));
+        jx = hash3_u(gid, p.view.z, p.view.w);
+        jy = hash3_u(gid + 17u, p.view.z, p.view.w + 9u);
     }
     let sx = (2.0 * (x + jx) / f32(w) - 1.0);
     let sy = (1.0 - 2.0 * (y + jy) / f32(h));

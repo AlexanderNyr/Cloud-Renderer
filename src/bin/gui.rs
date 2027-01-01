@@ -739,19 +739,33 @@ impl App {
         let (slot, ctx) = (self.saved.clone(), ctx.clone());
         self.msg = (tr("Saving…").into(), false);
         std::thread::spawn(move || {
-            let h = post::denoise(&film.snapshot(), p.denoise);
-            let mut m = (String::new(), false);
-            for path in &paths {
-                m = match post::save(&h, &p, alpha, path) {
-                    Ok(()) => (trf("Saved: {}", &[&path.display()]), false),
-                    Err(e) => (trf("Could not save {}: {}", &[&path.display(), &e]), true),
-                };
-                if m.1 {
-                    break;
+            // Decrement even if the thread panics, so on_exit never waits forever.
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Relaxed);
                 }
             }
+            let _guard = Guard(saving.clone());
+            let result = catch_panic(|| {
+                let h = post::denoise(&film.snapshot(), p.denoise);
+                let mut m = (String::new(), false);
+                for path in &paths {
+                    m = match post::save(&h, &p, alpha, path) {
+                        Ok(()) => (trf("Saved: {}", &[&path.display()]), false),
+                        Err(e) => (trf("Could not save {}: {}", &[&path.display(), &e]), true),
+                    };
+                    if m.1 {
+                        break;
+                    }
+                }
+                m
+            });
+            let m = match result {
+                Ok(m) => m,
+                Err(e) => (trf("Could not save: {}", &[&e]), true),
+            };
             *slot.lock().unwrap() = Some(m);
-            saving.fetch_sub(1, Relaxed);
             ctx.request_repaint();
         });
     }
@@ -767,10 +781,15 @@ impl App {
                 let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or(PathBuf::from(".")).join("renders");
                 let _ = std::fs::create_dir_all(&dir);
                 let settings = self.job.as_ref().map(|j| Settings { post: self.s.post.clone(), ..j.settings.clone() });
-                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let name = format!("cloud_{t}_{id}");
                 // With its settings next to it, the frame can always be repeated or refined.
-                let _ = std::fs::write(dir.join(format!("cloud_{t}.json")), serde_json::to_string_pretty(&settings).unwrap());
-                self.save_to(vec![dir.join(format!("cloud_{t}.exr")), dir.join(format!("cloud_{t}.png"))], ctx);
+                if let Some(settings) = settings {
+                    if let Ok(text) = serde_json::to_string_pretty(&settings) {
+                        let _ = std::fs::write(dir.join(format!("{name}.json")), text);
+                    }
+                }
+                self.save_to(vec![dir.join(format!("{name}.exr")), dir.join(format!("{name}.png"))], ctx);
             }
         }
     }
@@ -1519,7 +1538,8 @@ impl eframe::App for App {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.autosave_frame(&ctx);
-        while self.saving.load(Relaxed) > 0 {
+        let t = Instant::now();
+        while self.saving.load(Relaxed) > 0 && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }

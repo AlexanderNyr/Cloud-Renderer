@@ -297,5 +297,11 @@
   "Geocentric latitude, north positive.": "Latitude geocêntrica; norte positivo.",
   "East positive; flight wraps at the date line.": "Este positivo; o voo atravessa a linha de mudança de data.",
   "Height above the spherical Earth reference surface.": "Altitude acima da superfície de referência esférica da Terra.",
-  "Procedural clouds around the whole planet.": "Nuvens procedurais em volta de todo o planeta."
+  "Procedural clouds around the whole planet.": "Nuvens procedurais em volta de todo o planeta.",
+  "Advances cloud shape and texture during video and realtime playback. Zero keeps them fixed.": "Avança a forma e a textura das nuvens durante o vídeo e a reprodução em tempo real. Zero mantém-nas fixas.",
+  "Linear radiance multiplier for the environment.": "Multiplicador linear de radiância para o ambiente.",
+  "Rotation of the panorama around the vertical axis.": "Rotação do panorama em torno do eixo vertical.",
+  "Distance to the sharp plane.": "Distância ao plano de foco.",
+  "Three to sixteen blades make a polygonal aperture.": "Três a dezesseis lâminas formam uma abertura poligonal.",
+  "Could not save: {}": "Não foi possível salvar: {}"
 }
